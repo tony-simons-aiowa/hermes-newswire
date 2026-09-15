@@ -8,3 +8,5 @@ graphify-out/
 # interaction-test harness artifacts (generated)
 tests/ui/.stubs-interaction/
 tests/ui/interaction-loader.mjs
+
+trusted_endpoints.txt
