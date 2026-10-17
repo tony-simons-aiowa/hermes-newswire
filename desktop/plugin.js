@@ -160,6 +160,8 @@ function ensureStyles() {
     `.${ID}-tab { background: none; border: 0; padding: 0.25rem 0.5rem; font-size: 0.8125rem; color: var(--ui-text-secondary); cursor: pointer; border-radius: 0.25rem; font-family: inherit; }`,
     `.${ID}-tab[data-active="1"] { color: var(--ui-text-primary); background: var(--ui-bg-tertiary); font-weight: 600; }`,
     `.${ID}-tab:hover { color: var(--ui-text-primary); }`,
+    `.${ID}-back { display: inline-flex; align-items: center; gap: 0.25rem; background: none; border: 1px solid var(--ui-stroke-secondary); padding: 0.25rem 0.5rem; font-size: 0.75rem; color: var(--ui-text-secondary); cursor: pointer; border-radius: 0.25rem; font-family: inherit; }`,
+    `.${ID}-back:hover { border-color: var(--ui-accent); color: var(--ui-text-primary); }`,
     `.${ID}-scrollwrap { flex: 1 1 0%; min-height: 0; }`,
     `.${ID}-list { display: flex; flex-direction: column; }`,
     `.${ID}-row { display: flex; gap: 0.75rem; padding: 0.625rem 1rem; border-bottom: 1px solid var(--ui-stroke-tertiary, var(--ui-stroke-secondary)); align-items: flex-start; }`,
@@ -1221,6 +1223,21 @@ function NewswirePage() {
   useEffect(() => { storageSet?.('latestPrefs', prefs) }, [prefs]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { storageSet?.('lastTab', tab) }, [tab]) // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Escape returns to chat (this page replaces the whole workspace; Esc is the
+  // universal "leave where I am" gesture). Don't steal Esc while typing.
+  useEffect(() => {
+    const onKey = e => {
+      if (e.key === 'Escape' && e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName || '')) {
+        return
+      }
+      if (e.key === 'Escape') {
+        host.navigate('/')
+      }
+    }
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [])
+
   // Palette "Add Source" → land on Sources tab with the add card focused.
   useEffect(() => {
     if (addSignal > addArmed.current) {
@@ -1230,11 +1247,19 @@ function NewswirePage() {
   }, [addSignal])
 
   return jsxs('div', { className: `${ID}-page`, children: [
-    jsxs('div', { className: `${ID}-tabs`, role: 'tablist', 'aria-label': 'Newswire sections', children: [
-      jsx('span', { style: { fontWeight: 700, fontSize: '0.75rem', letterSpacing: '0.08em', color: 'var(--ui-accent)' }, children: 'NEWSWIRE' }),
-      jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'latest' ? 'true' : 'false', 'data-active': tab === 'latest' ? '1' : '0', onClick: () => setTab('latest'), children: 'Latest' }),
-      jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'sources' ? 'true' : 'false', 'data-active': tab === 'sources' ? '1' : '0', onClick: () => setTab('sources'), children: `Sources${sources.length ? ` (${sources.length})` : ''}` }),
-      jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'settings' ? 'true' : 'false', 'data-active': tab === 'settings' ? '1' : '0', onClick: () => setTab('settings'), children: 'Settings' })
+    jsxs('div', { className: `${ID}-tabs`, children: [
+      jsx('button', {
+        className: `${ID}-back`,
+        onClick: () => host.navigate('/'),
+        title: 'Back to chat',
+        'aria-label': 'Back to chat',
+        children: '← Back to chat'
+      }),
+      jsxs('div', { role: 'tablist', 'aria-label': 'Newswire sections', style: { display: 'inline-flex', alignItems: 'center', gap: '0.75rem' }, children: [
+        jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'latest' ? 'true' : 'false', 'data-active': tab === 'latest' ? '1' : '0', onClick: () => setTab('latest'), children: 'Latest' }),
+        jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'sources' ? 'true' : 'false', 'data-active': tab === 'sources' ? '1' : '0', onClick: () => setTab('sources'), children: `Sources${sources.length ? ` (${sources.length})` : ''}` }),
+        jsx('button', { className: `${ID}-tab`, role: 'tab', 'aria-selected': tab === 'settings' ? 'true' : 'false', 'data-active': tab === 'settings' ? '1' : '0', onClick: () => setTab('settings'), children: 'Settings' })
+      ]})
     ]}),
     tab === 'latest' ? jsx(LatestTab, { sources, prefs, setPrefs }) :
     tab === 'sources' ? jsx(SourcesTab, { sources, onChanged, autofocusAdd: addFocusArmed }) :
