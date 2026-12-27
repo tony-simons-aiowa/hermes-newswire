@@ -456,7 +456,9 @@ _TRUSTED_LOCAL_NETS = (
 def _trusted_endpoints_path() -> Path:
     if _TRUSTED_ENDPOINTS_FILE is not None:
         return _TRUSTED_ENDPOINTS_FILE
-    return get_hermes_home() / "state" / "newswire" / "trusted_endpoints.txt"
+    # Alongside the shared newswire DB (see _shared_home), so a profile
+    # session sees the same allowlist the default session does.
+    return _shared_home() / "state" / "newswire" / "trusted_endpoints.txt"
 
 
 def _parse_trusted_line(raw: str) -> tuple[str, int | None] | None:
