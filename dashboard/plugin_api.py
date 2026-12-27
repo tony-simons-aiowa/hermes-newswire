@@ -422,42 +422,151 @@ def _ip_is_blocked(ip_text: str) -> bool:
     return False
 
 
-# --- LOCAL PATCH (self-hosted feeds): opt-in trusted endpoints ----------------
-# Upstream SSRF policy requires every source URL to resolve to public IPs only,
-# which forbids self-hosted feed generators on the same machine (RSSHub, ...).
-# Opt back in per exact host:port via a plain text file at the plugin root:
-#   ~/.hermes/plugins/hermes-newswire/trusted_endpoints.txt
-# One "host:port" per line, '#' comments, exact match only, no wildcards.
-# File missing or empty = upstream behavior 100% unchanged.
-_TRUSTED_ENDPOINTS_FILE = Path(__file__).resolve().parent.parent / "trusted_endpoints.txt"
+# ---------------------------------------------------------------------------
+# Opt-in trusted endpoints (self-hosted feed generators)
+# ---------------------------------------------------------------------------
+# The SSRF policy requires every source URL to resolve to public addresses
+# only, which locks out feed generators running next to Hermes (RSSHub,
+# FreshRSS, miniflux, a cron-written static feed). A user can opt individual
+# local services back in with an exact host:port allowlist kept beside the
+# plugin's state:
+#     ~/.hermes/state/newswire/trusted_endpoints.txt
+# One entry per line, e.g. "localhost:1200" or "[::1]:1200"; '#' starts a
+# comment; exact match only, no wildcards. A portless entry matches only the
+# scheme's default port (443 https / 80 http). Missing or empty file leaves
+# the policy unchanged.
+#
+# Trust is granted to the URL the user configured (a source's feed_url, an
+# OPML entry, or a URL pasted into discovery) and to nothing else: a fetch
+# that started on an untrusted URL cannot be steered into a trusted endpoint
+# by a redirect or a <link> tag, and icons are never trusted. Trusted
+# endpoints may still only resolve to loopback or private addresses — never
+# link-local/cloud-metadata, multicast, reserved or unspecified.
+_TRUSTED_ENDPOINTS_FILE: Path | None = None  # test seam; None -> default path
+_TRUSTED_LOCAL_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _trusted_endpoints_path() -> Path:
+    if _TRUSTED_ENDPOINTS_FILE is not None:
+        return _TRUSTED_ENDPOINTS_FILE
+    return get_hermes_home() / "state" / "newswire" / "trusted_endpoints.txt"
+
+
+def _parse_trusted_line(raw: str) -> tuple[str, int | None] | None:
+    """Parse one allowlist line into (host, port|None); None = unusable line."""
+    line = raw.split("#", 1)[0].strip().lower()
+    if not line:
+        return None
+    if line.startswith("["):                # bracketed IPv6, optional :port
+        end = line.find("]")
+        if end < 0:
+            return None
+        host, rest = line[1:end], line[end + 1:]
+        if rest == "":
+            port_text = ""
+        elif rest.startswith(":"):
+            port_text = rest[1:]
+        else:
+            return None
+    else:
+        host, sep, port_text = line.rpartition(":")
+        if not sep:
+            host, port_text = line, ""
+        elif ":" in host:                   # bare IPv6 is ambiguous: use [ ]
+            return None
+    if not host:
+        return None
+    if port_text == "":
+        return host, None
+    if not port_text.isdigit():
+        return None
+    port = int(port_text)
+    if not 1 <= port <= 65535:
+        return None
+    return host, port
+
+
+def _trusted_entries() -> list[tuple[str, int | None]]:
+    try:
+        text = _trusted_endpoints_path().read_text(encoding="utf-8")
+    except OSError:
+        return []
+    out: list[tuple[str, int | None]] = []
+    for raw in text.splitlines():
+        entry = _parse_trusted_line(raw)
+        if entry is not None:
+            out.append(entry)
+    return out
 
 
 def _trusted_endpoint(host: str, port: int | None, scheme: str) -> bool:
-    try:
-        lines = _TRUSTED_ENDPOINTS_FILE.read_text(encoding="utf-8").splitlines()
-    except OSError:
+    """True when host/port exactly match an allowlist entry (scheme-aware)."""
+    h = (host or "").strip("[]").lower()
+    if not h:
         return False
-    default_port = 443 if scheme.lower() == "https" else 80
-    h = (host or "").lower()
-    port = port if port else default_port
-    wants = {f"{h}:{port}"}
-    if port == default_port:  # a portless line means "scheme default port"
-        wants.add(h)
-    return any(
-        line.strip().lower() in wants
-        for line in lines
-        if line.strip() and not line.strip().startswith("#")
-    )
-# --- END LOCAL PATCH ----------------------------------------------------------
+    default_port = 443 if (scheme or "").lower() == "https" else 80
+    effective = port if port is not None else default_port
+    for entry_host, entry_port in _trusted_entries():
+        if entry_host != h:
+            continue
+        if entry_port is None:
+            if effective == default_port:
+                return True
+        elif entry_port == effective:
+            return True
+    return False
 
 
-def _resolve_validated_ips(url: str) -> list[str]:
+def _is_trusted_url(url: str) -> bool:
+    """True when url's scheme, host and port exactly match the allowlist."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme.lower() not in ALLOWED_SCHEMES:
+            return False
+        host = parts.hostname
+        if not host:
+            return False
+        port = parts.port  # ValueError for out-of-range ports
+    except ValueError:
+        return False
+    return _trusted_endpoint(host, port, parts.scheme)
+
+
+def _ip_is_trusted_local(ip_text: str) -> bool:
+    """May a trusted endpoint resolve to this address?
+
+    Loopback and private (RFC1918 / IPv6 ULA) only. Link-local (which includes
+    cloud metadata such as 169.254.169.254), multicast, reserved and
+    unspecified stay blocked even for trusted endpoints.
+    """
+    try:
+        ip = ipaddress.ip_address(ip_text)
+    except ValueError:
+        return False
+    if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+        return False
+    return any(ip in net for net in _TRUSTED_LOCAL_NETS if net.version == ip.version)
+
+
+def _resolve_validated_ips(url: str, *, trusted: bool = False) -> list[str]:
     """SSRF gate: return the addresses a URL may be contacted on, or raise.
 
     Raise UnsafeURL unless url is http(s) and resolves to public IPs only.
     The returned list is the *validated set*: every member passed the
     public-IP policy, and — critically — nothing outside this list may be
     dialed for this URL (see ``_PinnedIPBackend``).
+
+    ``trusted=True`` lets an allowlisted exact host:port skip the public-IP
+    policy. Callers pass it only for the URL the user configured — never for
+    redirect hops, discovery candidates or icons. Trusted hosts still must
+    resolve to loopback/private addresses and nothing else.
     """
     try:
         parts = urlsplit(url)
@@ -468,24 +577,27 @@ def _resolve_validated_ips(url: str) -> list[str]:
     host = parts.hostname
     if not host:
         raise UnsafeURL(f"no hostname in URL: {url!r}")
-    # --- LOCAL PATCH: skip the public-IP policy for opt-in trusted endpoints ---
-    # Exact host:port match against trusted_endpoints.txt (see helper above).
-    # Resolution still happens so the caller's IP pinning stays intact; only the
-    # public-IP policy is skipped, for this one endpoint explicitly opted in.
     try:
-        _explicit_port = parts.port
-    except ValueError:
-        _explicit_port = None
-    if _trusted_endpoint(host, _explicit_port, parts.scheme or ""):
+        port = parts.port  # ValueError for an out-of-range port
+    except ValueError as exc:
+        raise UnsafeURL(f"invalid port in URL: {url!r}") from exc
+    if trusted and _trusted_endpoint(host, port, parts.scheme):
+        # Opt-in local endpoint: skip the public-IP policy for this exact
+        # host:port, but only for loopback/private destinations. Resolution
+        # still happens so the caller's IP pinning stays intact.
         try:
             ipaddress.ip_address(host)
-            return [host]
+            candidates = [host]
         except ValueError:
-            resolved = _resolve_host_sync(host)
-            if not resolved:
+            candidates = _resolve_host_sync(host)
+            if not candidates:
                 raise UnsafeURL(f"cannot resolve host: {host!r}")  # noqa: B904
-            return resolved
-    # --- END LOCAL PATCH ---
+        for ip_text in candidates:
+            if not _ip_is_trusted_local(ip_text):
+                raise UnsafeURL(
+                    f"trusted endpoint {host!r} resolves to a non-local address: {ip_text}"
+                )
+        return candidates
     # Literal IP: check directly. Hostname: every resolved address must be public.
     try:
         ipaddress.ip_address(host)
@@ -500,9 +612,9 @@ def _resolve_validated_ips(url: str) -> list[str]:
     return candidates
 
 
-def _assert_public_http_url(url: str) -> None:
+def _assert_public_http_url(url: str, *, trusted: bool = False) -> None:
     """Raise UnsafeURL unless url is http(s) and resolves to public IPs only."""
-    _resolve_validated_ips(url)
+    _resolve_validated_ips(url, trusted=trusted)
 
 
 class _PinnedIPBackend:
@@ -587,7 +699,8 @@ class FetchOutcome:
     url: str = ""  # final URL after redirects
 
 
-async def _validate_and_pin(url: str, backend: "_PinnedIPBackend | None") -> None:
+async def _validate_and_pin(url: str, backend: "_PinnedIPBackend | None", *,
+                            trusted: bool = False) -> None:
     """Resolve + SSRF-validate one hop URL, then pin the approved addresses.
 
     This is the anti-DNS-rebinding core: the same resolution whose results
@@ -601,7 +714,7 @@ async def _validate_and_pin(url: str, backend: "_PinnedIPBackend | None") -> Non
     ``_newswire_mock_transport``): production callers must hold a pinned
     backend — ``_http_fetch`` enforces that before any resolution happens.
     """
-    candidates = await asyncio.to_thread(_resolve_validated_ips, url)
+    candidates = await asyncio.to_thread(_resolve_validated_ips, url, trusted=trusted)
     if backend is None:  # test-only MockTransport client: gate only
         return
     keys = {urlsplit(url).hostname or ""}
@@ -617,7 +730,7 @@ async def _validate_and_pin(url: str, backend: "_PinnedIPBackend | None") -> Non
 
 
 async def _http_fetch(url: str, *, headers: dict[str, str] | None = None,
-                      max_bytes: int = MAX_BODY_BYTES) -> FetchOutcome:
+                      max_bytes: int = MAX_BODY_BYTES, trusted: bool = False) -> FetchOutcome:
     """GET with SSRF-checked, IP-pinned manual redirects, timeouts, 5 MB cap.
 
     Per hop: resolve → validate every address against the public-IP policy →
@@ -655,7 +768,7 @@ async def _http_fetch(url: str, *, headers: dict[str, str] | None = None,
     try:
         async with client:
             for _hop in range(MAX_REDIRECTS + 1):
-                await _validate_and_pin(current, pin_backend)
+                await _validate_and_pin(current, pin_backend, trusted=trusted)
                 async with client.stream("GET", current, headers=hop_headers) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308):
                         location = resp.headers.get("location")
@@ -725,9 +838,29 @@ async def _http_post_json(url: str, payload: dict[str, Any],
         raise RuntimeError(f"network error posting to {url}: {exc}") from exc
 
 
-async def _assert_public_http_url_sync(url: str) -> None:
+async def _assert_public_http_url_sync(url: str, *, trusted: bool = False) -> None:
     """Async wrapper: DNS resolution runs in a worker thread."""
-    await asyncio.to_thread(_assert_public_http_url, url)
+    await asyncio.to_thread(_assert_public_http_url, url, trusted=trusted)
+
+
+async def _http_fetch_as(url: str, *, trusted: bool = False, **kwargs: Any) -> FetchOutcome:
+    """``_http_fetch`` that forwards the trust flag only when it is granted.
+
+    Trust is passed exclusively for user-configured URLs (see ``_is_trusted_url``);
+    everything else calls the fetch exactly as before, so the default path and
+    any test seam that replaces ``_http_fetch`` keep the original signature.
+    """
+    if trusted:
+        return await _http_fetch(url, trusted=True, **kwargs)
+    return await _http_fetch(url, **kwargs)
+
+
+async def _assert_configured_url_sync(url: str) -> None:
+    """Validate a user-configured URL; allowlisted endpoints may be local."""
+    if _is_trusted_url(url):
+        await _assert_public_http_url_sync(url, trusted=True)
+    else:
+        await _assert_public_http_url_sync(url)
 
 
 def _install_pin_backend(client) -> "_PinnedIPBackend | None":
@@ -1021,7 +1154,10 @@ async def refresh_source(source_id: int) -> dict[str, Any]:
 
     now = _now_iso()
     try:
-        outcome = await _http_fetch(feed_url, headers=_conditional_headers(etag, lm))
+        outcome = await _http_fetch_as(
+            feed_url, headers=_conditional_headers(etag, lm),
+            trusted=_is_trusted_url(feed_url),
+        )
     except Exception as exc:  # fetch failure: record + isolate
         with _db() as conn:
             conn.execute(
@@ -1341,13 +1477,14 @@ def list_sources() -> dict[str, Any]:
     return {"sources": items}
 
 
-async def _probe_feed(feed_url: str) -> tuple[bool, dict[str, Any] | None, str, "FetchOutcome | None"]:
+async def _probe_feed(feed_url: str, *, trusted: bool = False
+                      ) -> tuple[bool, dict[str, Any] | None, str, "FetchOutcome | None"]:
     """Fetch a URL and report (is_feed, parsed_feed, content_type, outcome).
 
     The outcome is returned so callers can persist the etag/last-modified that
     actually belong to the feed response (never a preceding HTML page).
     """
-    outcome = await _http_fetch(feed_url)
+    outcome = await _http_fetch_as(feed_url, trusted=trusted)
     ctype = outcome.headers.get("content-type", "")
     if outcome.status != 200:
         return False, None, ctype, outcome
@@ -1414,8 +1551,11 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return {"source": _source_row(row), "articles_added": 0}
 
     # Feed or site? Fetch once; if it's not a feed, discover candidates on the page.
+    # Trust (when allowlisted) is for the URL the user typed — never for
+    # candidates found in the page below.
+    trusted = _is_trusted_url(url)
     try:
-        outcome = await _http_fetch(url)
+        outcome = await _http_fetch_as(url, trusted=trusted)
     except UnsafeURL as exc:
         # F5: a policy rejection is a client error, not an upstream failure.
         raise _err(400, "unsafe_url", str(exc)) from exc
@@ -1437,7 +1577,7 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         errors: list[str] = []
         for cand in candidates[:MAX_DISCOVERY_PROBES]:
             try:
-                is_feed, cand_feed, _, cand_outcome = await _probe_feed(cand)
+                is_feed, cand_feed, _, cand_outcome = await _probe_feed(cand, trusted=trusted)
             except Exception as exc:
                 errors.append(f"{cand}: {exc}")
                 continue
@@ -1462,7 +1602,8 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         icon_url = str(payload.get("icon_url") or "").strip()
         if icon_url:
             try:
-                _assert_public_http_url(icon_url)
+                _assert_public_http_url(icon_url,
+                                       trusted=trusted and _is_trusted_url(icon_url))
             except UnsafeURL:
                 icon_url = ""  # a bad icon never blocks adding the source
         cur = conn.execute(
@@ -1841,7 +1982,8 @@ async def opml_import(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
                 continue
         # Verify the feed is real and grab its title + first articles.
         try:
-            is_feed, feed, _, feed_outcome = await _probe_feed(feed_url)
+            is_feed, feed, _, feed_outcome = await _probe_feed(
+                feed_url, trusted=_is_trusted_url(feed_url))
         except Exception as exc:
             errors.append({"feed_url": feed_url, "error": str(exc)[:300]})
             continue
@@ -1874,8 +2016,9 @@ async def discover(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     url = str(payload.get("url") or "").strip()
     if not url:
         raise _err(400, "missing_url", "body must include 'url'")
+    trusted = _is_trusted_url(url)
     try:
-        outcome = await _http_fetch(url)
+        outcome = await _http_fetch_as(url, trusted=trusted)
     except UnsafeURL as exc:
         # F5: a policy rejection is a client error, not an upstream failure.
         raise _err(400, "unsafe_url", str(exc)) from exc
@@ -1900,7 +2043,7 @@ async def discover(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     for cand in candidates[:MAX_DISCOVERY_PROBES]:
         entry: dict[str, Any] = {"url": cand}
         try:
-            outcome = await _http_fetch(cand)
+            outcome = await _http_fetch_as(cand, trusted=trusted)
         except Exception as exc:
             entry["is_feed"] = False
             entry["error"] = str(exc)[:300]
@@ -1947,7 +2090,7 @@ async def search_feeds(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if "://" in q or q.startswith("www.") or "." in q.split()[0] and " " not in q:
         try:
             url = q if "://" in q else f"https://{q}"
-            await _assert_public_http_url_sync(url)
+            await _assert_configured_url_sync(url)
             disc = await _discover_url(url)
             return {"query": q, "results": disc, "via": "discovery"}
         except UnsafeURL as exc:
@@ -1989,7 +2132,7 @@ async def search_feeds(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if "." in q and " " not in q:
         try:
             url = f"https://{q}"
-            await _assert_public_http_url_sync(url)
+            await _assert_configured_url_sync(url)
             disc = await _discover_url(q if "://" in q else url)
             return {"query": q, "results": disc, "via": "discovery"}
         except UnsafeURL as exc:
@@ -2010,8 +2153,9 @@ async def _is_safe_image_url(u: str | None) -> bool:
 
 async def _discover_url(url: str) -> list[dict[str, Any]]:
     """Shared discovery core for /discover and /search (hostname form)."""
+    trusted = _is_trusted_url(url)
     try:
-        outcome = await _http_fetch(url)
+        outcome = await _http_fetch_as(url, trusted=trusted)
     except Exception as exc:
         raise _err(502, "fetch_failed", f"could not fetch {url}: {exc}") from exc
     if outcome.status != 200:
@@ -2032,7 +2176,7 @@ async def _discover_url(url: str) -> list[dict[str, Any]]:
     for cand in candidates[:MAX_DISCOVERY_PROBES]:
         entry: dict[str, Any] = {"url": cand, "feed_url": cand}
         try:
-            outcome = await _http_fetch(cand)
+            outcome = await _http_fetch_as(cand, trusted=trusted)
         except Exception as exc:
             entry["is_feed"] = False
             entry["error"] = str(exc)[:300]

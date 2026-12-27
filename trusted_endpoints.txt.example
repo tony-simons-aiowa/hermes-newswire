@@ -1,5 +1,16 @@
-# Opt-in trusted endpoints for self-hosted feed generators (local patch).
-# One "host:port" per line (port omitted = scheme default, 443 https / 80 http).
-# Exact match only, no wildcards. Only list services you run and trust.
-# Copy to trusted_endpoints.txt next to this file to enable.
+# Opt-in trusted endpoints for self-hosted feed generators.
+#
+# One "host:port" per line; '#' starts a comment; exact match only, no wildcards.
+# A portless entry matches only the scheme's default port (443 https / 80 http).
+# IPv6 literals need brackets: [::1]:1200
+#
+# Save this as ~/.hermes/state/newswire/trusted_endpoints.txt (the plugin's
+# state directory, so a plugin reinstall does not remove it).
+#
+# Trust applies only to the URL you configure (a source's feed URL, an OPML
+# entry, or a URL you paste into discovery). Redirects, discovery candidates
+# and icons never inherit it, and trusted hosts may only resolve to loopback
+# or private addresses (never link-local/cloud-metadata).
+#
+# Only list services you run and trust.
 # localhost:1200
