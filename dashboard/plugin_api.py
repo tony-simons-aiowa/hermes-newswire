@@ -11,8 +11,9 @@ Design (M2 backend, Kanban t_e0c80073):
 * Feed parsing ported from the proven stdlib parser in the ``rss-feeds`` skill
   (``research/rss-feeds/scripts/feed.py``): RSS 2.0 / RSS 1.0 RDF / Atom /
   JSON Feed, plus HTML discovery via ``<link rel=alternate>`` and common paths.
-* SQLite storage under ``<HERMES_HOME>/state/newswire/newswire.db`` (WAL),
-  home resolved via ``hermes_constants.get_hermes_home()`` at call time.
+* SQLite storage under ``<SHARED_HOME>/state/newswire/newswire.db`` (WAL),
+  where SHARED_HOME is the DEFAULT/shared Hermes home (``get_default_hermes_root()``)
+  — the fleet board's store is shared across profiles, not profile-local.
 * All fetches go through one seam — ``_http_fetch`` — which enforces the SSRF
   policy (http/https only, DNS-resolved IP allow-listing per hop, redirect
   target validation BEFORE following, ≤3 redirects, 5s connect / 15s total,
@@ -79,12 +80,38 @@ from fastapi import APIRouter, Body, HTTPException, Query
 from fastapi.responses import Response
 
 try:  # available in-gateway; tests get it via the hermes-agent venv
-    from hermes_constants import get_hermes_home
+    from hermes_constants import get_hermes_home, get_default_hermes_root
 except Exception:  # pragma: no cover - defensive fallback
     import os
 
     def get_hermes_home() -> Path:  # type: ignore[misc]
         return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
+
+    def get_default_hermes_root() -> Path:  # type: ignore[misc]
+        env = os.environ.get("HERMES_HOME", "").strip()
+        native = Path.home() / ".hermes"
+        if not env:
+            return native
+        env_path = Path(env)
+        try:
+            env_path.resolve().relative_to(native.resolve())
+            return native
+        except ValueError:
+            return env_path.parent.parent if env_path.parent.name == "profiles" else env_path
+
+
+def _shared_home() -> Path:
+    """The DEFAULT/shared Hermes home that owns ``state/``, ``kanban.db`` and ``profiles/``.
+
+    ``get_hermes_home()`` is profile-aware: Hermes exports ``HERMES_HOME=<root>/profiles/<p>``
+    for agent/cron sessions, so it would point the newswire store at an empty profile-local
+    directory. The newswire DB and settings are shared state, not per-profile.
+    ``get_default_hermes_root()`` (hermes_constants) collapses ``<root>/profiles/<p>`` back
+    to ``<root>`` and keeps the default home as itself, so the default home and every
+    profile land on the same store. Existing profile-local databases are left where they
+    are (no automatic migration).
+    """
+    return Path(get_default_hermes_root())
 
 PLUGIN_VERSION = "0.1.0"
 USER_AGENT = f"hermes-newswire/{PLUGIN_VERSION} (+https://github.com/NousResearch/hermes-agent)"
@@ -135,6 +162,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "relative_time": True,
     "open_article_behavior": "internal",   # internal (preview pane) | external (OS browser)
     "only_unread": False,
+    # --- Signal lanes: news on; the Hyperliquid trades lane is opt-in ---
+    # No wallet address, watchlist or notifications are pre-set: the trades
+    # lane stays idle until the user enters their own address and flips it on.
+    "ticker_lanes": {"news": True, "trades": False},
+    "hl_address": "",
+    "hl_poll_interval": 60,
+    "watchlist": [],
+    "notify_on_watch": False,
+    "pins_enabled": True,
 }
 _TICKER_SPEEDS = {"slow", "normal", "fast"}
 
@@ -598,6 +634,50 @@ async def _http_fetch(url: str, *, headers: dict[str, str] | None = None,
     raise RuntimeError(f"too many redirects (>{MAX_REDIRECTS}) fetching {url}")
 
 
+async def _http_post_json(url: str, payload: dict[str, Any],
+                          *, max_bytes: int = MAX_BODY_BYTES) -> FetchOutcome:
+    """POST a JSON body through the same SSRF gate + pinned transport as GETs.
+
+    One hop only: redirects are refused (a POST silently re-sent to a redirect
+    target is never what this caller meant). Otherwise identical to
+    ``_http_fetch``: validate → pin → connect, with the body read under the same
+    cap; a production client without the pin backend fails closed.
+    """
+    import httpx
+
+    client = _build_async_client()
+    pin_backend = getattr(client, "_newswire_pin_backend", None)
+    if pin_backend is None and not getattr(client, "_newswire_mock_transport", False):
+        await client.aclose()
+        raise RuntimeError(
+            f"refusing to POST {url!r}: SSRF IP-pinning transport unavailable "
+            "(httpx/httpcore internals changed?)"
+        )
+    try:
+        async with client:
+            await _validate_and_pin(url, pin_backend)
+            async with client.stream("POST", url, json=payload) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    raise RuntimeError(
+                        f"refusing to follow redirect for POST {url}: HTTP {resp.status_code}"
+                    )
+                body = b""
+                async for chunk in resp.aiter_bytes():
+                    body += chunk
+                    if len(body) > max_bytes:
+                        raise UnsafeURL(f"response body exceeds {max_bytes} bytes")
+                return FetchOutcome(
+                    status=resp.status_code,
+                    headers={k.lower(): v for k, v in resp.headers.items()},
+                    body=body,
+                    url=url,
+                )
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(f"timeout posting to {url}") from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"network error posting to {url}: {exc}") from exc
+
+
 async def _assert_public_http_url_sync(url: str) -> None:
     """Async wrapper: DNS resolution runs in a worker thread."""
     await asyncio.to_thread(_assert_public_http_url, url)
@@ -663,6 +743,7 @@ CREATE TABLE IF NOT EXISTS sources (
   name TEXT NOT NULL,
   url TEXT NOT NULL DEFAULT '',
   feed_url TEXT NOT NULL UNIQUE,
+  kind TEXT NOT NULL DEFAULT 'feed',
   enabled INTEGER NOT NULL DEFAULT 1,
   category TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
@@ -700,7 +781,7 @@ def _now_iso() -> str:
 
 
 def _db_path() -> Path:
-    return get_hermes_home() / "state" / "newswire" / "newswire.db"
+    return _shared_home() / "state" / "newswire" / "newswire.db"
 
 
 def _connect() -> sqlite3.Connection:
@@ -733,6 +814,8 @@ def _db() -> Iterator[sqlite3.Connection]:
                 """UPDATE sources SET articles_ever = (
                        SELECT COUNT(*) FROM articles WHERE articles.source_id = sources.id)"""
             )
+        if "kind" not in cols:
+            conn.execute("ALTER TABLE sources ADD COLUMN kind TEXT NOT NULL DEFAULT 'feed'")
         yield conn
         conn.commit()
     finally:
@@ -799,6 +882,7 @@ def _source_row(row: sqlite3.Row) -> dict[str, Any]:
         "name": row["name"],
         "url": row["url"],
         "feed_url": row["feed_url"],
+        "kind": (row["kind"] if "kind" in row.keys() else "feed"),
         "enabled": bool(row["enabled"]),
         "category": row["category"],
         "created_at": row["created_at"],
@@ -884,6 +968,8 @@ async def refresh_source(source_id: int) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
         if row is None:
             return {"source_id": source_id, "ok": False, "error": "source not found"}
+        if row["kind"] == "telegram":
+            return await _refresh_telegram_source(source_id, row)
         feed_url, etag, lm, name = row["feed_url"], row["etag"], row["last_modified"], row["name"]
 
     now = _now_iso()
@@ -1247,6 +1333,39 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         except (TypeError, ValueError):
             raise _err(400, "bad_refresh_interval", "refresh_interval must be int in [30, 86400]") from None
 
+    kind = str(payload.get("kind") or "feed").strip() or "feed"
+    if kind not in {"feed", "telegram"}:
+        raise _err(400, "bad_kind", "kind must be 'feed' or 'telegram'")
+
+    # Telegram: no feed probe — the t.me/s channel preview is HTML, parsed by
+    # the telegram refresh branch. Accept t.me/<user> or t.me/s/<user>, store
+    # the normalized preview URL; the first refresh ingests current posts.
+    if kind == "telegram":
+        # Accept t.me/<user> or t.me/s/<user>. The optional "s/" must be matched
+        # as a unit: "s?" would swallow the first letter of a channel whose name
+        # starts with s (t.me/spacex -> t.me/s/pacex).
+        m = re.fullmatch(r"https?://(?:t\.me|telegram\.me)/(?:s/)?([A-Za-z0-9_]{2,64})/?",
+                         url, re.IGNORECASE)
+        if not m:
+            raise _err(400, "bad_telegram_url", "telegram sources must be https://t.me/s/<username>")
+        username = m.group(1).lower()
+        tg_feed = f"https://t.me/s/{username}"
+        # Be polite to t.me's preview pages: 15 min unless the caller chose one.
+        tg_interval = refresh_interval if refresh_interval is not None else 900
+        now = _now_iso()
+        with _db() as conn:
+            dup = conn.execute("SELECT id FROM sources WHERE feed_url=?", (tg_feed,)).fetchone()
+            if dup:
+                raise _err(409, "duplicate", f"source already exists (id {dup['id']}) for {tg_feed}")
+            cur = conn.execute(
+                """INSERT INTO sources (name, url, feed_url, kind, enabled, category, created_at, updated_at, refresh_interval)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (name or username, tg_feed, tg_feed, "telegram", int(enabled), category, now, now, tg_interval),
+            )
+            sid = cur.lastrowid
+            row = conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
+        return {"source": _source_row(row), "articles_added": 0}
+
     # Feed or site? Fetch once; if it's not a feed, discover candidates on the page.
     try:
         outcome = await _http_fetch(url)
@@ -1407,6 +1526,8 @@ def list_articles(
     unread: bool = Query(False),
     include_summary: bool = Query(True),
     include_disabled_sources: bool = Query(False),
+    watch: bool = Query(False),
+    severity: str | None = Query(None, pattern="^(high|normal)$"),
 ) -> dict[str, Any]:
     where, vals = [], []
     if source_id is not None:
@@ -1419,28 +1540,45 @@ def list_articles(
     if not include_disabled_sources:
         where.append("s.enabled=1")
     clause = f"WHERE {' AND '.join(where)}" if where else ""
+    filter_mode = bool(watch or severity)
+    watch_rx = None
     with _db() as conn:
+        watch_rx = _watch_regex(conn)
         total = conn.execute(
             f"""SELECT COUNT(*) c FROM articles a
                 JOIN sources s ON s.id = a.source_id {clause}""",
             vals
         ).fetchone()["c"]
+        # Watch/severity are regex predicates evaluated in Python, so they run
+        # over the full ordered set before paging: LIMIT/OFFSET in SQL would
+        # cut matches off the tail and make `total` the page length instead of
+        # the match count.
+        page_sql = "" if filter_mode else "\n                LIMIT ? OFFSET ?"
         rows = conn.execute(
             f"""SELECT a.*, s.name AS source_name, s.url AS src_url, s.feed_url AS src_feed_url,
                        s.favicon_url AS stored_favicon
                 FROM articles a
                 JOIN sources s ON s.id = a.source_id
                 {clause}
-                ORDER BY COALESCE(a.published_at, a.discovered_at) DESC, a.id DESC
-                LIMIT ? OFFSET ?""",
-            vals + [limit, offset],
+                ORDER BY COALESCE(a.published_at, a.discovered_at) DESC, a.id DESC{page_sql}""",
+            vals if filter_mode else vals + [limit, offset],
         ).fetchall()
     items = []
     for r in rows:
         item = _article_row(r, include_summary=include_summary, source_name=r["source_name"])
         stored = (r["stored_favicon"] or "").strip() if "stored_favicon" in r.keys() else ""
         item["favicon_url"] = stored or _favicon_for_source(r)
+        matched = bool(watch_rx and watch_rx.search(f"{r['title'] or ''} {r['author'] or ''} {r['summary'] or ''}"[:500]))
+        item["watch"] = matched
+        item["severity"] = "high" if matched else "normal"
         items.append(item)
+    if filter_mode:
+        if watch:
+            items = [i for i in items if i["watch"]]
+        if severity:
+            items = [i for i in items if i["severity"] == severity]
+        total = len(items)
+        items = items[offset:offset + limit]
     return {
         "items": items,
         "total": total,
@@ -1514,6 +1652,46 @@ def _validate_setting(key: str, value: Any) -> Any:
         if key == "refresh_interval" and not 30 <= iv <= 86400:
             raise _err(400, "bad_range", "refresh_interval must be in [30, 86400]")
         return iv
+    if key == "ticker_lanes":
+        if not isinstance(value, dict) or not value:
+            raise _err(400, "bad_type", "ticker_lanes must be a non-empty object")
+        allowed_lanes = {"news", "trades"}
+        out = {}
+        for k, v in value.items():
+            if k not in allowed_lanes:
+                raise _err(400, "bad_lane", f"unknown lane: {k}")
+            if not isinstance(v, bool):
+                raise _err(400, "bad_type", f"ticker_lanes.{k} must be a boolean")
+            out[k] = v
+        return out
+    if key == "hl_address":
+        if not isinstance(value, str):
+            raise _err(400, "bad_type", "hl_address must be a string")
+        value = value.strip()
+        if value and not re.fullmatch(r"0x[0-9a-fA-F]{40}", value):
+            raise _err(400, "bad_address", "hl_address must be a 0x + 40-hex address")
+        return value
+    if key == "hl_poll_interval":
+        try:
+            v = int(value)
+        except (TypeError, ValueError):
+            raise _err(400, "bad_type", "hl_poll_interval must be an integer") from None
+        if not 15 <= v <= 3600:
+            raise _err(400, "bad_range", "hl_poll_interval must be in [15, 3600]")
+        return v
+    if key == "watchlist":
+        if not isinstance(value, list):
+            raise _err(400, "bad_type", "watchlist must be a list of keywords")
+        out = []
+        for w in value:
+            s = str(w).strip().upper()
+            if s and s not in out:
+                out.append(s)
+        return out
+    if key in {"notify_on_watch", "pins_enabled"}:
+        if not isinstance(value, bool):
+            raise _err(400, "bad_type", f"{key} must be a boolean")
+        return value
     raise _err(400, "unknown_setting", f"unknown setting: {key}")  # unreachable
 
 
@@ -1950,3 +2128,346 @@ async def get_icon(url: str = Query(...)) -> dict[str, Any]:
     if fetch_error:
         resp["error"] = fetch_error
     return resp
+# ===========================================================================
+# Signal lanes — Hyperliquid trades (public info API, zero keys), opt-in.
+# 2026-09-17 build.
+# ===========================================================================
+
+_HL_INFO = "https://api.hyperliquid.xyz/info"
+# Spot coins that are USD-pegged — valued 1:1 rather than priced off the book.
+_HL_STABLES = {"USDC", "USDT", "USDT0", "USDE", "USDH", "DAI"}
+_HL_TIMEOUT = 10.0
+_hl_cache: dict[str, Any] = {"snapshot": None, "fetched_at": 0.0, "error": None}
+_WATCH_CACHE: dict[str, Any] = {"key": None, "re": None}
+
+# Per-coin conviction floor shown next to open positions (a static heuristic;
+# no local trading state is read).
+_TOKEN_FLOOR = {"BTC": 70, "ETH": 68, "SOL": 55, "HYPE": 40}
+
+
+def _watch_regex(conn: sqlite3.Connection):
+    """Compiled regex over the watchlist setting (word-boundary, case-insensitive).
+
+    Result is cached keyed on the serialized watchlist; None when empty so the
+    cheap path stays a falsy check.
+    """
+    key = json.dumps(get_setting(conn, "watchlist"), sort_keys=True)
+    if _WATCH_CACHE["key"] == key:
+        return _WATCH_CACHE["re"]
+    try:
+        words = [str(w).strip() for w in (get_setting(conn, "watchlist") or []) if str(w).strip()]
+        r = re.compile(r"\b(" + "|".join(re.escape(w) for w in words) + r")\b", re.IGNORECASE) if words else None
+    except Exception:
+        r = None
+    _WATCH_CACHE.update({"key": key, "re": r})
+    return r
+
+
+def _fmt(v: Any, nd: int = 2) -> float | None:
+    if v is None:
+        return None
+    try:
+        return round(float(v), nd)
+    except (TypeError, ValueError):
+        return None
+
+
+async def _hl_post(payload: dict[str, Any]) -> Any:
+    """POST to the Hyperliquid public info endpoint through the shared SSRF
+    seam (validate → pin → connect), so the lane obeys the same gate and
+    pinned-IP transport as every feed fetch."""
+    out = await _http_post_json(_HL_INFO, payload)
+    if out.status != 200:
+        raise RuntimeError(f"hyperliquid HTTP {out.status} posting to {_HL_INFO}")
+    return json.loads(out.body.decode("utf-8", "replace"))
+
+
+async def _hl_spot_prices() -> dict[str, float]:
+    """{coin: usd} for USDC-quoted spot pairs, from spotMeta + allMids.
+
+    spotMeta.universe entries carry their own mids key in ``name`` ("@1" for
+    most pairs, "PURR/USDC" for the legacy one) and name their tokens by index
+    (``tokens[0]`` base, ``tokens[1]`` quote). The quote must be USDC; the base
+    token's name is the balance coin. Only called when a NON-stable spot
+    balance exists — a wallet holding just USDC should not pay two extra API
+    calls to learn that $1 == $1.
+    """
+    out: dict[str, float] = {}
+    try:
+        meta = await _hl_post({"type": "spotMeta"})
+        mids = await _hl_post({"type": "allMids"})
+    except Exception:
+        return out
+    tokens = [t for t in ((meta or {}).get("tokens") or []) if isinstance(t, dict)]
+    by_index = {t.get("index"): t for t in tokens}
+    usdc_idx = next((i for i, t in by_index.items()
+                     if str(t.get("name") or "").upper() == "USDC"), None)
+    if usdc_idx is None:
+        usdc_idx = next((tokens.index(t) for t in tokens
+                         if str(t.get("name") or "").upper() == "USDC"), None)
+    for u in ((meta or {}).get("universe") or []):
+        if not isinstance(u, dict):
+            continue
+        pair_tokens = u.get("tokens") or []
+        if len(pair_tokens) != 2 or pair_tokens[1] != usdc_idx:
+            continue
+        base = by_index.get(pair_tokens[0]) or {}
+        coin = str(base.get("name") or "").upper()
+        px = _fmt((mids or {}).get(str(u.get("name") or "")), 8)
+        if coin and px:
+            out[coin] = px
+    return out
+
+
+def _hl_position_row(p: dict[str, Any], dex: str | None) -> dict[str, Any] | None:
+    try:
+        szi = float(p.get("szi") or 0)
+    except (TypeError, ValueError):
+        return None
+    if abs(szi) < 1e-12:
+        return None
+    entry = float(p.get("entryPx") or 0)
+    upnl = float(p.get("unrealizedPnl") or 0)
+    mark = float(p.get("positionValue") or 0) / abs(szi) if abs(szi) > 1e-12 else 0.0
+    upnl_pct = (upnl / (abs(szi) * entry)) * 100 if entry else 0.0
+    liq = float(p.get("liquidationPx") or 0)
+    liq_pct = (abs(mark - liq) / mark) * 100 if mark else None
+    lev = p.get("leverage")
+    if isinstance(lev, dict):
+        lev = lev.get("value")
+    return {
+        "coin": p.get("coin"),
+        "dex": dex,
+        "side": "LONG" if szi > 0 else "SHORT",
+        "size": abs(szi),
+        "entry_px": _fmt(entry),
+        "mark_px": _fmt(mark, 4),
+        "upnl": _fmt(upnl),
+        "upnl_pct": _fmt(upnl_pct),
+        "liq_px": _fmt(liq),
+        "liq_pct": _fmt(liq_pct),
+        "lev": _fmt(lev),
+        "margin_used": _fmt(p.get("marginUsed")),
+    }
+
+
+async def _hl_fetch(conn: sqlite3.Connection) -> dict[str, Any]:
+    addr = str(get_setting(conn, "hl_address") or "").strip()
+    if not addr or not re.fullmatch(r"0x[0-9a-fA-F]{40}", addr):
+        return {"ok": False, "error": "no_hl_address", "positions": [], "spot": [], "fills": [],
+                "account_value": None, "withdrawable": None, "fetched_at": _now_iso()}
+    try:
+        chs = await _hl_post({"type": "clearinghouseState", "user": addr, "dex": ""})
+        positions = [_hl_position_row(p.get("position") or {}, None)
+                     for p in (chs.get("assetPositions") or [])]
+        positions = [p for p in positions if p]
+        warnings: list[str] = []
+
+        # HIP-3 builder DEXs margin independently (TradeXYZ, Felix, Ventuals,
+        # Kinetiq, Paragon...) — merge every clearinghouse so a held builder
+        # position never silently vanishes from the lane. Partial failures are
+        # surfaced in ``warnings`` instead of disappearing.
+        try:
+            dexes = await _hl_post({"type": "perpDexs"})
+        except Exception as exc:  # noqa: BLE001 — lane still renders
+            dexes = []
+            warnings.append(f"perpDexs: {type(exc).__name__}: {exc}"[:200])
+        for d in (dexes or []):
+            if not isinstance(d, dict):
+                continue
+            dex = d.get("name")
+            if not dex:
+                continue
+            try:
+                dchs = await _hl_post({"type": "clearinghouseState", "user": addr, "dex": dex})
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"dex {dex}: {type(exc).__name__}: {exc}"[:200])
+                continue
+            for p in (dchs.get("assetPositions") or []):
+                row = _hl_position_row(p.get("position") or {}, dex)
+                if row:
+                    positions.append(row)
+
+        ms = chs.get("marginSummary") or {}
+        account_value = _fmt(ms.get("accountValue"))
+        withdrawable = _fmt(ms.get("withdrawable"))
+
+        spot_bal: list[dict[str, Any]] = []
+        try:
+            spot = await _hl_post({"type": "spotClearinghouseState", "user": addr})
+            for b in (spot.get("balances") or []):
+                try:
+                    total = float(b.get("total") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if total > 0:
+                    spot_bal.append({"coin": b.get("coin"), "total": _fmt(total, 6)})
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"spot state: {type(exc).__name__}: {exc}"[:200])
+
+        # Cross-ledger total. Hyperliquid keeps perp margin and spot cash in TWO ledgers:
+        # `marginSummary.accountValue` is perp equity only and reads $0 on a funded-but-flat
+        # account, so the lane needs the spot leg valued and added — otherwise the ticker
+        # shows "$0" for an account that plainly holds cash.
+        spot_rows: list[dict[str, Any]] = []
+        spot_value = 0.0
+        prices: dict[str, float] = {}
+        if any(str(b.get("coin") or "").upper() not in _HL_STABLES for b in spot_bal):
+            prices = await _hl_spot_prices()
+            if not prices:
+                warnings.append("spot prices unavailable; non-stable spot balances are unpriced")
+        for b in spot_bal:
+            coin = str(b.get("coin") or "")
+            amt = float(b.get("total") or 0)
+            px = 1.0 if coin.upper() in _HL_STABLES else prices.get(coin)
+            usd = round(amt * px, 2) if px else None          # unpriced coin: reported, not zeroed silently
+            if usd is not None:
+                spot_value += usd
+            spot_rows.append({"coin": coin, "total": b.get("total"), "usd": usd, "priced": px is not None})
+
+        fill_rows: list[dict[str, Any]] = []
+        try:
+            fills = await _hl_post({"type": "userFills", "user": addr})
+            for f in (fills or [])[:5]:
+                fill_rows.append({
+                    "coin": f.get("coin"), "dir": f.get("dir"),
+                    "sz": _fmt(f.get("sz"), 6), "px": _fmt(f.get("px"), 4),
+                    "time": f.get("time"),
+                })
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"fills: {type(exc).__name__}: {exc}"[:200])
+
+        # Conviction is a static per-coin floor; no private position-monitor
+        # state is read from disk.
+        for p in positions:
+            coin = p.get("coin") or ""
+            p["conviction"] = _TOKEN_FLOOR.get(coin)
+
+        snap = {
+            "ok": True, "error": None,
+            "fetched_at": _now_iso(),
+            "account_value": account_value,            # perp leg only (kept for compatibility)
+            "spot_value": round(spot_value, 2),        # spot leg in USD
+            "total_value": round((account_value or 0.0) + spot_value, 2),   # what the lane shows
+            "withdrawable": withdrawable,
+            "positions": positions,
+            "spot": spot_rows or spot_bal,
+            "fills": fill_rows,
+            "warnings": warnings,
+        }
+        _hl_cache.update({"snapshot": snap, "fetched_at": datetime.now(timezone.utc).timestamp(), "error": None})
+        return snap
+    except Exception as exc:  # noqa: BLE001 — lane never fails the page
+        _hl_cache["error"] = str(exc)[:300]
+        snap = dict(_hl_cache["snapshot"] or {})
+        snap["ok"] = False
+        snap["error"] = str(exc)[:300]
+        return snap
+
+
+@router.get("/trades")
+async def trades_lane() -> dict[str, Any]:
+    with _db() as conn:
+        interval = max(15, int(get_setting(conn, "hl_poll_interval") or 60))
+    cache = _hl_cache
+    fresh = (cache.get("snapshot") is not None
+             and (datetime.now(timezone.utc).timestamp() - cache.get("fetched_at", 0.0)) < interval)
+    if fresh:
+        return cache["snapshot"]
+    with _db() as conn:
+        return await _hl_fetch(conn)
+
+
+# ===========================================================================
+# Telegram channel sources (kind='telegram') — free t.me/s preview scrape.
+# Public channel preview page (https://t.me/s/<username>) renders recent posts
+# as HTML WITHOUT login: each message carries data-post="<user>/<id>",
+# <time datetime="ISO">, and a .tgme_widget_message_text block. Zero creds,
+# zero cost, no X API. Refresh branch in refresh_source().
+# ===========================================================================
+_TG_PREVIEW_NAME = "Telegram Channel"   # feed.get("format") label
+
+
+def _tg_username(feed_url: str) -> str:
+    return urlsplit(feed_url).path.rstrip("/").split("/")[-1] or ""
+
+
+def _parse_telegram_preview(username: str, body: bytes) -> list[dict[str, Any]]:
+    """Parse a t.me/s/<username> preview page into plugin entry dicts.
+
+    Message boundaries come from consecutive ``data-post`` markers so each
+    block reliably holds that message's own ``<time datetime>`` (a naive
+    fixed-width window misses it on long posts and silently yields NULL).
+    """
+    txt = body.decode("utf-8", "replace")
+    markers = list(re.finditer(r'data-post="([^"/]+)/(\d+)"', txt))
+    entries: dict[str, dict[str, Any]] = {}
+    for i, m in enumerate(markers):
+        chan, mid = m.group(1), m.group(2)
+        start = m.start()
+        end = markers[i + 1].start() if i + 1 < len(markers) else min(len(txt), start + 16000)
+        block = txt[start:end]
+        pub = None
+        tm = re.search(r"<time datetime=\"([^\"]+)\"", block)
+        if tm:
+            pub = tm.group(1).replace("Z", "+00:00")
+        text = ""
+        tmm = re.search(r"tgme_widget_message_text[^>]*>(.*?)</div>", block, re.S)
+        if tmm:
+            text = strip_html(tmm.group(1))
+        text = _WS_RE.sub(" ", text).strip()
+        # Skip pure media / sticker noise and non-post wrappers.
+        if not text or text.startswith(("t.me/", "Join Channel")):
+            continue
+        guid = f"tg-{chan.lower()}-{mid}"
+        entries[guid] = {
+            "guid": guid,
+            "link": f"https://t.me/{chan}/{mid}",
+            "title": text[:180] or "(telegram message)",
+            "summary": text[:2000],
+            "author": username,
+            "published": pub,
+        }
+    return sorted(entries.values(), key=lambda e: int(e["guid"].rsplit("-", 1)[-1]), reverse=True)
+
+
+async def _refresh_telegram_source(source_id: int, row: sqlite3.Row) -> dict[str, Any]:
+    """Fetch t.me/s preview, parse posts, insert via the shared dedup ladder."""
+    username = _tg_username(row["feed_url"])
+    now = _now_iso()
+
+    def _fail(msg: str) -> dict[str, Any]:
+        with _db() as conn:
+            conn.execute(
+                "UPDATE sources SET last_checked_at=?, last_error=?, error_count=error_count+1, updated_at=? WHERE id=?",
+                (now, msg[:500], now, source_id),
+            )
+        return {"source_id": source_id, "ok": False, "error": msg[:500]}
+
+    if not username:
+        return _fail("telegram source needs feed_url like https://t.me/s/<username>")
+    try:
+        outcome = await _http_fetch(row["feed_url"], headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"})
+    except Exception as exc:
+        return _fail(f"fetch failed: {exc}")
+    if outcome.status != 200:
+        return _fail(f"HTTP {outcome.status} fetching {row['feed_url']}")
+
+    entries = _parse_telegram_preview(username, outcome.body)
+    added = _insert_articles(source_id, row["feed_url"], {"title": row["name"] or username, "entries": entries})
+    with _db() as conn:
+        if added:
+            conn.execute("UPDATE sources SET articles_ever = articles_ever + ? WHERE id=?", (added, source_id))
+        conn.execute(
+            """UPDATE sources SET last_checked_at=?, last_success_at=?, last_error=NULL,
+               error_count=0, updated_at=? WHERE id=?""",
+            (now, now, now, source_id),
+        )
+        _apply_retention(conn)
+    return {
+        "source_id": source_id,
+        "ok": True,
+        "added": added,
+        "format": "telegram",
+        "preview_posts": len(entries),
+    }

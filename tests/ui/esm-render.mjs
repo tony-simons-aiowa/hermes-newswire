@@ -11,7 +11,7 @@
  *   - ticker pane is docked bottom, headerless, height follows font setting
  *   - ticker render produces region+brand+items; articles render as buttons
  *     with aria-labels; context-menu handler asks Hermes via prompt.submit
- *   - page render produces tablist with three role=tab buttons
+ *   - page render produces tablist with five role=tab buttons
  *   - Export OPML button calls the JSON-twin route (/opml/export.json)
  *
  * Run: node tests/ui/esm-render.mjs
@@ -380,7 +380,7 @@ await flush() // let the initial /settings promise resolve -> ticker pane regist
 const areas = contributions.map(c => c.area)
 check(areas.includes('routes'), 'ROUTES_AREA page contribution')
 check(areas.includes('sidebar.nav'), 'SIDEBAR_NAV_AREA contribution')
-check(areas.filter(a => a === 'palette').length === 5, 'five PALETTE_AREA commands, got ' + areas.filter(a => a === 'palette').length)
+check(areas.filter(a => a === 'palette').length === 6, 'six PALETTE_AREA commands, got ' + areas.filter(a => a === 'palette').length)
 check(areas.includes('panes'), 'ticker pane registered once settings resolved')
 check(contributions.filter(c => c.area === 'panes').length === 1, 'exactly one ticker pane (no duplicate registration)')
 
@@ -435,7 +435,7 @@ if (pageNode) {
   const tabsRow = collect(pageNode, n => n.props && n.props.role === 'tablist')[0]
   check(!!tabsRow, 'page tabs have role=tablist')
   const tabs = collect(pageNode, n => n.props && n.props.role === 'tab')
-  check(tabs.length === 3, 'three role=tab buttons, got ' + tabs.length)
+  check(tabs.length === 5, 'five role=tab buttons, got ' + tabs.length)
   check(tabs.every(t => t.props['aria-selected'] === 'true' || t.props['aria-selected'] === 'false'), 'tabs carry aria-selected')
 }
 
