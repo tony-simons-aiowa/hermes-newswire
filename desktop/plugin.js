@@ -12,8 +12,8 @@
  *   - Bottom pane strip: continuous scrolling headlines in a thin (28px)
  *     persistent strip docked to the workspace's bottom edge — sits above
  *     the statusbar, inserts one layout row, never overlaps other panes.
- *   - ROUTES_AREA /newswire page: Latest / Sources / Settings.
- *   - SIDEBAR_NAV_AREA row + 5 PALETTE_AREA commands.
+ *   - ROUTES_AREA /newswire page: Latest / Watchlist / Trades / Sources / Settings.
+ *   - SIDEBAR_NAV_AREA row + 6 PALETTE_AREA commands.
  *
  * Zero LLM usage: the renderer reads normalized cached state from the plugin
  * backend (SQLite), which alone performs feed polling. Feed HTML never reaches

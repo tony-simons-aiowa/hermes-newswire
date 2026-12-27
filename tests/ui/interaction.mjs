@@ -429,7 +429,7 @@ if (process.env.__NW_DEBUG) {
 // ---------------------------------------------------------------------------
 
 let tabs = findButtons(pageNode, n => n.props.role === 'tab')
-check(tabs.length === 3, 'page shows three tabs, got ' + tabs.length)
+check(tabs.length === 5, 'page shows five tabs, got ' + tabs.length)
 const settingsTab = tabs.find(t => directText(t).includes('Settings'))
 check(!!settingsTab, 'Settings tab exists')
 if (!settingsTab) {
