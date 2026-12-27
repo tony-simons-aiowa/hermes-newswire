@@ -1,6 +1,8 @@
+![Hermes Newswire](docs/banner.png)
+
 # Hermes Newswire
 
-![Hermes Newswire](assets/hermes-newswire-hero.webp)
+[Newswire hero illustration](assets/hermes-newswire-hero.webp)
 
 [![](https://img.shields.io/badge/X-%40tonysimons_-1DA1F2?style=for-the-badge&logo=x&logoColor=white)](https://x.com/tonysimons_)
 [![Support the Project](https://img.shields.io/badge/Support_the_Project-X%20Money-black?style=for-the-badge&logo=x&logoColor=white)](https://x.com/tonysimons_)
