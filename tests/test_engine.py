@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta, timezone
 from email.utils import format_datetime
 
 import pytest
@@ -346,12 +347,24 @@ def test_state_route(plugin, client):
 
 # --- Retention --------------------------------------------------------------------
 
-def test_retention_age(plugin, client, fake_fetch):
-    # Fresh article dated relative to "now" so the fixture never goes stale;
-    # old article predates every retention window (2024 < any cutoff).
-    from datetime import datetime, timedelta, timezone
+def test_default_retention_boundary(plugin, client, fake_fetch):
+    # At exactly seven days the first story survives. A second later only
+    # the newer story should remain, even when the feed returns HTTP 304.
+    url = "https://example.com/feed.xml"
+    plugin.datetime.instant = plugin.datetime.fromisoformat("2026-09-20T10:00:00+00:00")
+    fake_fetch({url: lambda h: ok(plugin)})
+    assert client.post(f"{PREFIX}/sources", json={"url": url}).status_code == 201
+    assert client.get(f"{PREFIX}/articles").json()["total"] == 2
 
-    fresh_dt = datetime.now(timezone.utc) - timedelta(hours=2)
+    plugin.datetime.instant += timedelta(seconds=1)
+    fake_fetch({url: lambda h: ok(plugin, b"", status=304)})
+    client.post(f"{PREFIX}/refresh-all")
+    items = client.get(f"{PREFIX}/articles").json()["items"]
+    assert [item["title"] for item in items] == ["Second post"]
+
+
+def test_retention_age(plugin, client, fake_fetch):
+    fresh_dt = plugin.datetime.now(timezone.utc) - timedelta(hours=2)
     fresh = ("<item><title>Fresh</title><link>https://example.com/new</link>"
              f"<pubDate>{format_datetime(fresh_dt)}</pubDate></item>").encode()
     old = b"""<item><title>Old</title><link>https://example.com/old</link><pubDate>Mon, 01 Jan 2024 00:00:00 GMT</pubDate></item>"""

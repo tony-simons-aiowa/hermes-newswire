@@ -7,6 +7,8 @@ re-fetch loop. The heal only fires for genuinely-never-parsed sources.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 from conftest import RSS2, outcome
 
 
@@ -21,21 +23,15 @@ def test_retention_pruned_feed_keeps_304_fast_path(plugin, client, fake_fetch):
     sid = r.json()["source"]["id"]
     assert r.json()["articles_added"] > 0
 
-    # All articles pruned by retention (simulate: max_article_age_hours tiny)
-    client.patch(f"{PREFIX}/settings", json={"max_article_age_hours": 0})
-    # age 0 = keep forever per docstring; force prune via direct retention call
-    import os, sqlite3
-    from pathlib import Path
-    db = Path(os.environ["HERMES_HOME"]) / "state" / "newswire" / "newswire.db"
-    conn = sqlite3.connect(db)
-    conn.execute("DELETE FROM articles WHERE source_id=?", (sid,))
-    conn.commit()
-    ever = conn.execute("SELECT articles_ever FROM sources WHERE id=?", (sid,)).fetchone()[0]
-    conn.close()
-    assert ever > 0  # migration backfilled from live rows
-
-    # 304 arrives → fast path, NO self-heal (articles_ever > 0), explanatory note
+    # Let the first 304 apply the real retention policy. The next 304
+    # must distinguish expired articles from a feed that never parsed.
+    assert client.get(f"{PREFIX}/articles").json()["total"] == 2
+    plugin.datetime.instant += timedelta(days=8)
     fake_fetch({url: lambda h: outcome(plugin, b"", status=304)})
+    first = client.post(f"{PREFIX}/sources/{sid}/refresh").json()
+    assert first["result"]["not_modified"] is True
+    assert client.get(f"{PREFIX}/articles").json()["total"] == 0
+
     r2 = client.post(f"{PREFIX}/sources/{sid}/refresh").json()
     assert r2["result"]["not_modified"] is True
     assert "self_heal" not in r2["result"]
