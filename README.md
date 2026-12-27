@@ -102,26 +102,23 @@ Ticker enabled · scroll speed · **text size 9–20px** (strip height follows) 
 
 ## Signal lanes (2026-09-17 desktop build)
 
-The ticker is now a **three-lane strip**: news · trades · agent. Lane toggles, watchlist, HL address, notification and pin settings live in Settings → Signal lanes / Signals.
+The ticker has two lanes: **news** (on by default) and **trades** (off by default — enable it after entering your own Hyperliquid address). Lane toggles, watchlist, HL address, notification and pin settings live in Settings → Signal lanes / Signals.
 
-- **Trades lane** — live Hyperliquid snapshot via the public info API (zero keys): open positions with uPnL/lev/liq-distance/conviction, or *Flat · acct $X · last fill* when flat. Handles the HIP-3 builder clearinghouses (`perpDexs` merge) so `xyz:`/`flx:`/etc. positions never vanish; conviction overlay from `~/.hermes/hl_state/entry_signals.json`. Poll interval default 60s.
-- **Agent lane** — Hermes health: cron failures (24h, from every profile's `executions.db` + `jobs.json` failure streaks), gateway heartbeat age, scheduler ticker age, kanban board churn.
-- **Health rail** — four non-scrolling dots (cron/gateway/ticker/board) pinned left of the marquee; click → Agent tab.
-- **Alert pins** — high-severity items (watchlist matches + cron failures) pin as a `⚠ n` chip instead of scrolling past.
-- **Watchlist lens** — keyword watchlist (default `HYPE BTC ETH SOL`): matched headlines are accent-highlighted in the strip, listed in the Watchlist tab, and can fire a desktop notification.
+- **Trades lane (opt-in)** — live Hyperliquid snapshot via the public info API (zero keys): open positions with uPnL/lev/liq-distance, or *Flat · acct $X · last fill* when flat. Handles the HIP-3 builder clearinghouses (`perpDexs` merge) so `xyz:`/`flx:`/etc. positions never vanish. Off by default with no address pre-filled: set `hl_address` and turn the trades lane on in Settings. Requests go through the same SSRF gate and pinned-IP transport as feeds. Poll interval default 60s.
+- **Alert pins** — high-severity items (watchlist matches) pin as a `⚠ n` chip instead of scrolling past.
+- **Watchlist lens** — keyword watchlist (empty by default): matched headlines are accent-highlighted in the strip, listed in the Watchlist tab, and can fire a desktop notification when `notify_on_watch` is enabled.
 - **Ask Hermes (bonus)** — ⌘K *Newswire: Ask Hermes About Last Item*, plus right-click / long-press on any lane item: sends a context-aware prompt to the focused chat (`prompt.submit`).
 
 ### New backend routes
 
 | Route | Purpose |
 |---|---|
-| `GET /trades` | Cached HL snapshot (positions across dexes, spot, fills, conviction) |
-| `GET /agent/health` | Signals + high-severity pins from cron/heartbeat/kanban |
+| `GET /trades` | Cached HL snapshot (positions across dexes, spot, fills) |
 | `GET /articles?watch=1` / `?severity=high` | Watchlist / severity filters; every article gains `watch` + `severity` |
 
 ### New settings
 
-`ticker_lanes {news,trades,agent}` · `hl_address` (0x + 40 hex) · `hl_poll_interval` (15–3600s) · `watchlist` (string list) · `notify_on_watch` (bool) · `pins_enabled` (bool)
+`ticker_lanes {news,trades}` (default: news on, trades off) · `hl_address` (0x + 40 hex; empty by default) · `hl_poll_interval` (15–3600s) · `watchlist` (string list; empty by default) · `notify_on_watch` (bool; default false) · `pins_enabled` (bool; default true)
 
 ## Telegram channel sources (v0.3.0-dev, 2026-09-17)
 
@@ -130,7 +127,6 @@ Free X alternative: public Telegram channels via their **`t.me/s/<username>` pre
 - **Add one in the UI**: Settings → Latest/Sources → paste `https://t.me/<user>` or `https://t.me/s/<user>` — instant add (kind auto-detected). Or `POST /sources {kind: "telegram", feed_url: "https://t.me/s/<user>"}`.
 - Works for channels that expose the public preview widget. If a channel has preview disabled the page returns no posts and the source stays quiet — pick a different channel.
 - Per-source `refresh_interval` default 900s to be polite to t.me; first refresh ingests ~10–20 recent posts, dedup holds thereafter (stale posts older than `max_article_age_hours` are pruned by retention as usual).
-- Starter set wired on Guy's box: `WatcherGuru`, `CoinTelegraph`, `@utoday_en`, `@glassnode` (category `telegram-crypto`).
 
 ## Test & verify
 

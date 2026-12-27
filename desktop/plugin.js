@@ -362,11 +362,12 @@ function useSources() {
   return [q, Array.isArray(q.data) ? q.data : []]
 }
 
-function useTrades() {
+function useTrades(enabled = true) {
   return useQuery({
     queryKey: [ID, 'trades'],
     queryFn: async () => ((await rest('/trades')) || {}),
-    refetchInterval: 45_000,
+    enabled,
+    refetchInterval: enabled ? 45_000 : false,
     staleTime: 40_000,
     retry: 1
   })
@@ -556,7 +557,7 @@ function NewswireTicker() {
   const paused = useValue($tickerPaused)
   const enabled = settings ? settings.ticker_enabled !== false : false
   const duration = SPEED_DURATIONS[settings?.ticker_speed] || 150
-  const lanes = settings?.ticker_lanes || { news: true, trades: true }
+  const lanes = settings?.ticker_lanes || { news: true, trades: false }
 
   const articlesQ = useQuery({
     queryKey: [ID, 'ticker', settings?.only_unread === true],
@@ -569,7 +570,7 @@ function NewswireTicker() {
     staleTime: TICKER_POLL_MS - 5_000,
     retry: false
   })
-  const tradesQ = useTrades()
+  const tradesQ = useTrades(lanes?.trades === true)
   const reduced = useReducedMotion()
   useAgeTick()
   const fontSizePx = Math.min(20, Math.max(9, Number(settings?.ticker_font_size) || 11))
@@ -590,7 +591,7 @@ function NewswireTicker() {
   }, [settings?.ticker_font_size, settings?.ticker_enabled])
 
   // Watchlist match → desktop notification (deduped per article id).
-  const notifyEnabled = settings?.notify_on_watch !== false
+  const notifyEnabled = settings?.notify_on_watch === true
   useEffect(() => {
     if (!notifyEnabled) return
     const list = articlesQ.data || []
@@ -901,7 +902,7 @@ function LatestTab({ sources, prefs, setPrefs }) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Page — Watchlist / Trades / Agent (signal-lane detail tabs)
+// Page — Watchlist / Trades (signal-lane detail tabs)
 // ─────────────────────────────────────────────────────────────────────────
 
 function WatchlistTab({ sources, prefs, setPrefs }) {
@@ -925,7 +926,7 @@ function WatchlistTab({ sources, prefs, setPrefs }) {
       jsx('span', { className: 'text-xs text-(--ui-text-quaternary)', children: (settings?.watchlist || []).join(', ') }),
       jsx('span', { style: { flex: 1 } }),
       jsx('label', { className: `${ID}-setlabel`, style: { gap: '0.375rem', display: 'inline-flex', alignItems: 'center' }, children: [
-        jsx(Switch, { size: 'xs', checked: settings?.notify_on_watch !== false, onCheckedChange: v => notify.mutate(v) }),
+        jsx(Switch, { size: 'xs', checked: settings?.notify_on_watch === true, onCheckedChange: v => notify.mutate(v) }),
         'Notify on match'
       ]})
     ]}),
@@ -1322,6 +1323,12 @@ function SettingsTab() {
   const [saveError, setSaveError] = useState('')
   const [hlAddr, setHlAddr] = useState(s?.hl_address || '')
   const [watchText, setWatchText] = useState((s?.watchlist || []).join(', '))
+  // Settings load asynchronously: re-seed the text inputs when the saved
+  // values change, so an early Save cannot echo an empty string over them.
+  const savedHlAddr = s?.hl_address || ''
+  const savedWatchlist = Array.isArray(s?.watchlist) ? s.watchlist.join(', ') : ''
+  useEffect(() => { setHlAddr(savedHlAddr) }, [savedHlAddr])
+  useEffect(() => { setWatchText(savedWatchlist) }, [savedWatchlist])
   openArticleMode = s?.open_article_behavior === 'external' ? 'external' : 'internal'
   const save = useMutation({
     mutationFn: patch => rest('/settings', { method: 'PATCH', body: patch }),
@@ -1420,7 +1427,7 @@ function SettingsTab() {
           jsx('div', { className: `${ID}-setgroup`, children: 'Signal lanes' }),
           jsx('div', { className: `${ID}-setrow`, children: ['news', 'trades'].map(k =>
             jsxs('span', { key: k, style: { display: 'inline-flex', gap: '0.375rem', alignItems: 'center' }, children: [
-              jsx(Switch, { size: 'xs', checked: (s.ticker_lanes || {})[k] !== false, onCheckedChange: v => save.mutate({ ticker_lanes: { ...(s.ticker_lanes || {}), [k]: v } }) }),
+              jsx(Switch, { size: 'xs', checked: (s.ticker_lanes || {})[k] === true, onCheckedChange: v => save.mutate({ ticker_lanes: { ...(s.ticker_lanes || {}), [k]: v } }) }),
               jsx('span', { className: `${ID}-setlabel`, children: `${k} lane` })
             ]})
           )}),
