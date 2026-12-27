@@ -170,3 +170,35 @@ def test_watch_filter_pages_over_all_matches(plugin, client, fake_fetch):
     assert r2["total"] == 4
     assert len(r2["items"]) == 2
     assert [i["title"] for i in r2["items"]].count("Market news") == 0
+
+
+# --- Spot valuation (pair name is the mids key; base token comes from tokens) ---
+
+@pytest.mark.anyio
+async def test_hl_spot_prices_use_pair_name_and_base_token(plugin, monkeypatch):
+    def handler(req):
+        payload = json.loads(req.content)
+        if payload["type"] == "spotMeta":
+            return httpx.Response(200, json={
+                "tokens": [
+                    {"name": "USDC", "index": 0},
+                    {"name": "PURR", "index": 1},
+                    {"name": "HYPE", "index": 150},
+                ],
+                "universe": [
+                    {"name": "@1", "tokens": [150, 0], "index": 1},
+                    {"name": "PURR/USDC", "tokens": [1, 0], "index": 2},
+                    {"name": "@2", "tokens": [1, 2], "index": 3},
+                ],
+            })
+        return httpx.Response(200, json={"@1": "25.5", "PURR/USDC": "0.2"})
+
+    install_transport(plugin, monkeypatch, handler, resolve=["93.184.216.34"])
+    prices = await plugin._hl_spot_prices()
+    assert prices == {"HYPE": 25.5, "PURR": 0.2}
+
+
+def test_telegram_sources_default_to_a_polite_refresh_interval(plugin, client):
+    r = client.post(f"{PREFIX}/sources", json={"url": "https://t.me/somechannel", "kind": "telegram"})
+    assert r.status_code == 201, r.text
+    assert r.json()["source"]["refresh_interval"] == 900

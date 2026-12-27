@@ -104,11 +104,12 @@ def _shared_home() -> Path:
     """The DEFAULT/shared Hermes home that owns ``state/``, ``kanban.db`` and ``profiles/``.
 
     ``get_hermes_home()`` is profile-aware: Hermes exports ``HERMES_HOME=<root>/profiles/<p>``
-    for agent/cron sessions, so it would point every fleet-wide path into an empty profile-local
-    store. The newswire DB, the HL signal cache, the fleet cron dirs, the gateway heartbeat and
-    the fleet kanban board are SHARED fleet state, not per-profile. ``get_default_hermes_root()``
-    (hermes_constants) collapses ``<root>/profiles/<p>`` back to ``<root>`` and keeps the default
-    home as itself, so the default home and every profile land on the same shared store.
+    for agent/cron sessions, so it would point the newswire store at an empty profile-local
+    directory. The newswire DB and settings are shared state, not per-profile.
+    ``get_default_hermes_root()`` (hermes_constants) collapses ``<root>/profiles/<p>`` back
+    to ``<root>`` and keeps the default home as itself, so the default home and every
+    profile land on the same store. Existing profile-local databases are left where they
+    are (no automatic migration).
     """
     return Path(get_default_hermes_root())
 
@@ -1349,6 +1350,8 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             raise _err(400, "bad_telegram_url", "telegram sources must be https://t.me/s/<username>")
         username = m.group(1).lower()
         tg_feed = f"https://t.me/s/{username}"
+        # Be polite to t.me's preview pages: 15 min unless the caller chose one.
+        tg_interval = refresh_interval if refresh_interval is not None else 900
         now = _now_iso()
         with _db() as conn:
             dup = conn.execute("SELECT id FROM sources WHERE feed_url=?", (tg_feed,)).fetchone()
@@ -1357,7 +1360,7 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
             cur = conn.execute(
                 """INSERT INTO sources (name, url, feed_url, kind, enabled, category, created_at, updated_at, refresh_interval)
                    VALUES (?,?,?,?,?,?,?,?,?)""",
-                (name or username, tg_feed, tg_feed, "telegram", int(enabled), category, now, now, refresh_interval),
+                (name or username, tg_feed, tg_feed, "telegram", int(enabled), category, now, now, tg_interval),
             )
             sid = cur.lastrowid
             row = conn.execute("SELECT * FROM sources WHERE id=?", (sid,)).fetchone()
@@ -2180,10 +2183,14 @@ async def _hl_post(payload: dict[str, Any]) -> Any:
 
 
 async def _hl_spot_prices() -> dict[str, float]:
-    """{coin: usd} for USDC-quoted spot pairs, from spotMeta + '@index' mids.
+    """{coin: usd} for USDC-quoted spot pairs, from spotMeta + allMids.
 
-    Only called when a NON-stable spot balance exists — a wallet holding just USDC
-    should not pay two extra API calls to learn that $1 == $1.
+    spotMeta.universe entries carry their own mids key in ``name`` ("@1" for
+    most pairs, "PURR/USDC" for the legacy one) and name their tokens by index
+    (``tokens[0]`` base, ``tokens[1]`` quote). The quote must be USDC; the base
+    token's name is the balance coin. Only called when a NON-stable spot
+    balance exists — a wallet holding just USDC should not pay two extra API
+    calls to learn that $1 == $1.
     """
     out: dict[str, float] = {}
     try:
@@ -2191,13 +2198,24 @@ async def _hl_spot_prices() -> dict[str, float]:
         mids = await _hl_post({"type": "allMids"})
     except Exception:
         return out
+    tokens = [t for t in ((meta or {}).get("tokens") or []) if isinstance(t, dict)]
+    by_index = {t.get("index"): t for t in tokens}
+    usdc_idx = next((i for i, t in by_index.items()
+                     if str(t.get("name") or "").upper() == "USDC"), None)
+    if usdc_idx is None:
+        usdc_idx = next((tokens.index(t) for t in tokens
+                         if str(t.get("name") or "").upper() == "USDC"), None)
     for u in ((meta or {}).get("universe") or []):
-        name = str((u or {}).get("name") or "")
-        if "/" not in name or not name.upper().endswith("/USDC"):
+        if not isinstance(u, dict):
             continue
-        px = _fmt((mids or {}).get("@" + str((u or {}).get("index"))), 8)
-        if px:
-            out[name.split("/", 1)[0]] = px
+        pair_tokens = u.get("tokens") or []
+        if len(pair_tokens) != 2 or pair_tokens[1] != usdc_idx:
+            continue
+        base = by_index.get(pair_tokens[0]) or {}
+        coin = str(base.get("name") or "").upper()
+        px = _fmt((mids or {}).get(str(u.get("name") or "")), 8)
+        if coin and px:
+            out[coin] = px
     return out
 
 

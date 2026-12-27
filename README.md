@@ -100,6 +100,10 @@ use to fetch binaries itself (upstream seam gap worth closing generically).
 
 Ticker enabled · scroll speed · **text size 9–20px** (strip height follows) · pause on hover · show source · relative time · only-unread · max article age · max headlines · refresh interval (30s–24h, default 5min). Conditional GETs (ETag/Last-Modified → 304) keep polling cheap.
 
+## State storage
+
+The newswire database and settings live at `<Hermes root>/state/newswire/newswire.db`, shared across profiles (Hermes sets `HERMES_HOME` to a profile directory in agent/cron sessions; the plugin resolves the shared root instead so the ticker does not go blank when the profile changes). A database created by an earlier build inside a profile directory is not migrated automatically — copy it to the shared path if you want that history.
+
 ## Signal lanes (2026-09-17 desktop build)
 
 The ticker has two lanes: **news** (on by default) and **trades** (off by default — enable it after entering your own Hyperliquid address). Lane toggles, watchlist, HL address, notification and pin settings live in Settings → Signal lanes / Signals.
