@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,20 @@ def load_plugin(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
 
 @pytest.fixture
 def plugin(monkeypatch, tmp_path):
-    return load_plugin(monkeypatch, tmp_path)
+    # The shared feeds have fixed publication dates for parser assertions.
+    # Keep the plugin's wall clock nearby without changing timers or SQLite.
+    class FeedClock(datetime):
+        instant = datetime(2026, 9, 13, 12, tzinfo=timezone.utc)
+
+        @classmethod
+        def now(cls, tz=None):
+            if tz is None:
+                return cls.instant.astimezone().replace(tzinfo=None)
+            return cls.instant.astimezone(tz)
+
+    mod = load_plugin(monkeypatch, tmp_path)
+    monkeypatch.setattr(mod, "datetime", FeedClock)
+    return mod
 
 
 @pytest.fixture
