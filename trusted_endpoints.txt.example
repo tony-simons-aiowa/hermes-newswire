@@ -4,13 +4,16 @@
 # A portless entry matches only the scheme's default port (443 https / 80 http).
 # IPv6 literals need brackets: [::1]:1200
 #
-# Save this as ~/.hermes/state/newswire/trusted_endpoints.txt (the plugin's
-# state directory, so a plugin reinstall does not remove it).
+# Save as <Hermes root>/state/newswire/trusted_endpoints.txt (normally under
+# ~/.hermes, shared across profiles and kept across plugin reinstalls).
 #
-# Trust applies only to the URL you configure (a source's feed URL, an OPML
-# entry, or a URL you paste into discovery). Redirects, discovery candidates
-# and icons never inherit it, and trusted hosts may only resolve to loopback
-# or private addresses (never link-local/cloud-metadata).
+# The local exception is available when the starting URL is allowlisted (a
+# source feed, an OPML entry, or a discovery URL). Each redirect hop or
+# discovered feed must independently match the allowlist to use it; otherwise
+# the normal public-IP checks apply. An unlisted starting URL cannot gain the
+# exception through a redirect or discovery. Proxied icon fetches never use it.
+# All addresses for a trusted target must be loopback, RFC1918 IPv4, or IPv6
+# unique-local (never link-local or cloud metadata).
 #
 # Only list services you run and trust.
 # localhost:1200

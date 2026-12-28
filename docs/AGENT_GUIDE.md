@@ -95,13 +95,16 @@ chains, and HTML/script injection. Accordingly:
   exemption is the explicit test seam (`_newswire_mock_transport`-flagged
   MockTransport clients, which never open sockets).
 - Redirects repeat the whole cycle per hop: resolve → validate the new
-  host's address set → pin → connect. A previous hop's approval is never
-  reused for a different hostname (`MAX_REDIRECTS=3` still applies).
+  host's address set → pin → connect (`MAX_REDIRECTS=3`). The optional shared
+  `state/newswire/trusted_endpoints.txt` local exception is available only
+  for requests starting at an allowlisted endpoint. Each redirect hop or
+  discovery candidate must independently match an allowlist entry to use it;
+  otherwise it goes through the public-IP policy. See the example file.
 - `_http_fetch` caps: `MAX_REDIRECTS=3`, `CONNECT_TIMEOUT=5s`,
   `TOTAL_TIMEOUT=15s`, `MAX_BODY_BYTES=5MB` (streaming, aborted mid-body).
-- Favicons: the backend never fetches favicon URLs — it only validates them
-  (`_assert_public_http_url` / `_is_safe_image_url`) and returns them to
-  the renderer, which loads them as frontend `<img>` sources.
+- Favicons: `/icon.json` fetches through the public-IP gate and pinned
+  transport without the local exception. The renderer uses the returned
+  image data URL, not the upstream URL, in `<img>`.
 - `strip_html` removes all markup before storage; the renderer renders
   plain text only. Do not add rich HTML rendering of feed content.
 - Policy rejections surface as `400 unsafe_url` (client error), distinct
@@ -132,8 +135,13 @@ gate.
   re-registers → React #185 infinite loop. Keep the guard.
 - **Page** (`/newswire`, ROUTES_AREA + sidebar nav + 5 palette commands):
   `LatestTab` (search, source filter, grouping picker, read state,
-  pagination), `SourcesTab` (add via topic search or URL discovery,
-  enable/disable, edit, delete, OPML), `SettingsTab`.
+  pagination), `WatchlistTab`, `TradesTab`, `SourcesTab` (add via topic
+  search or URL discovery, enable/disable, edit, delete, OPML), `SettingsTab`.
+- **Trades**: the mounted Trades tab and enabled ticker trades lane share the
+  address/revision-keyed `/trades` query (45s; disabled without an address).
+  `hl_poll_interval` controls backend cache freshness, not renderer cadence.
+  The backend increments the revision on real wallet changes and discards
+  results from previous selections, including failure fallback.
 - **Grouping** (`groupTickerArticles` + page sections): newest | by source
   (contiguous blocks, dividers) | unread first. Pure client transform.
 - **Article opening** (`openArticle`): default internal — POST `/preview`

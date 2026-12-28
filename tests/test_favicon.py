@@ -31,7 +31,8 @@ def test_feed_host_prefix_stripped(plugin, client, fake_fetch):
     assert "domain=arstechnica.com" in items[0]["favicon_url"]
 
 
-def test_stored_icon_url_wins(plugin, client, fake_fetch):
+def test_stored_icon_url_wins(plugin, client, fake_fetch, monkeypatch):
+    monkeypatch.setattr(plugin, "_resolve_host_sync", lambda host: ["93.184.216.34"])
     fake_fetch({"https://example.com/feed.xml": lambda h: outcome(plugin, RSS2)})
     r = client.post(f"{PREFIX}/sources", json={
         "url": "https://example.com/feed.xml",

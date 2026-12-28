@@ -66,6 +66,7 @@ import logging
 import re
 import socket
 import sqlite3
+import threading
 import time
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -436,10 +437,9 @@ def _ip_is_blocked(ip_text: str) -> bool:
 # scheme's default port (443 https / 80 http). Missing or empty file leaves
 # the policy unchanged.
 #
-# Trust is granted to the URL the user configured (a source's feed_url, an
-# OPML entry, or a URL pasted into discovery) and to nothing else: a fetch
-# that started on an untrusted URL cannot be steered into a trusted endpoint
-# by a redirect or a <link> tag, and icons are never trusted. Trusted
+# A configured feed, OPML entry, or discovery URL must start out allowlisted
+# to enable the exception. Each redirect or discovery target must separately
+# match the allowlist; proxied icon fetches never use the exception. Trusted
 # endpoints may still only resolve to loopback or private addresses — never
 # link-local/cloud-metadata, multicast, reserved or unspecified.
 _TRUSTED_ENDPOINTS_FILE: Path | None = None  # test seam; None -> default path
@@ -566,9 +566,9 @@ def _resolve_validated_ips(url: str, *, trusted: bool = False) -> list[str]:
     dialed for this URL (see ``_PinnedIPBackend``).
 
     ``trusted=True`` lets an allowlisted exact host:port skip the public-IP
-    policy. Callers pass it only for the URL the user configured — never for
-    redirect hops, discovery candidates or icons. Trusted hosts still must
-    resolve to loopback/private addresses and nothing else.
+    policy when the request starts from a trusted URL. Each redirect hop and
+    discovery candidate must also match. Trusted hosts must resolve only to
+    addresses in the supported loopback/private ranges.
     """
     try:
         parts = urlsplit(url)
@@ -848,8 +848,8 @@ async def _assert_public_http_url_sync(url: str, *, trusted: bool = False) -> No
 async def _http_fetch_as(url: str, *, trusted: bool = False, **kwargs: Any) -> FetchOutcome:
     """``_http_fetch`` that forwards the trust flag only when it is granted.
 
-    Trust is passed exclusively for user-configured URLs (see ``_is_trusted_url``);
-    everything else calls the fetch exactly as before, so the default path and
+    Trust here comes from the starting URL (see ``_is_trusted_url``); the
+    fetch rechecks the actual target. The default path and
     any test seam that replaces ``_http_fetch`` keep the original signature.
     """
     if trusted:
@@ -1011,8 +1011,11 @@ def get_setting(conn: sqlite3.Connection, key: str) -> Any:
     return json.loads(row["value"])
 
 
+_HL_ADDRESS_REVISION = "hl_address_revision"  # server-owned; not a writable setting
+
+
 def all_settings(conn: sqlite3.Connection) -> dict[str, Any]:
-    out = dict(DEFAULT_SETTINGS)
+    out = {**DEFAULT_SETTINGS, _HL_ADDRESS_REVISION: 0}
     for row in conn.execute("SELECT key, value FROM settings"):
         try:
             out[row["key"]] = json.loads(row["value"])
@@ -1553,8 +1556,8 @@ async def add_source(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
         return {"source": _source_row(row), "articles_added": 0}
 
     # Feed or site? Fetch once; if it's not a feed, discover candidates on the page.
-    # Trust (when allowlisted) is for the URL the user typed — never for
-    # candidates found in the page below.
+    # The URL the user typed determines whether the local exception is
+    # available; the gate independently checks each candidate's endpoint.
     trusted = _is_trusted_url(url)
     try:
         outcome = await _http_fetch_as(url, trusted=trusted)
@@ -1890,10 +1893,22 @@ def patch_settings(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
     if not isinstance(payload, dict) or not payload:
         raise _err(400, "empty_patch", "settings payload must be a non-empty object")
     validated = {k: _validate_setting(k, v) for k, v in payload.items()}
-    with _db() as conn:
-        for k, v in validated.items():
-            set_setting(conn, k, v)
-        settings = all_settings(conn)
+    with _hl_state_lock:
+        changed = False
+        with _db() as conn:
+            if "hl_address" in validated:
+                # Serialize revision allocation even if multiple processes use this DB.
+                if not conn.in_transaction:  # a schema backfill may already hold the write lock
+                    conn.execute("BEGIN IMMEDIATE")
+                address, revision = _hl_identity(all_settings(conn))
+                changed = address != validated["hl_address"].lower()
+                if changed:
+                    set_setting(conn, _HL_ADDRESS_REVISION, revision + 1)
+            for k, v in validated.items():
+                set_setting(conn, k, v)
+            settings = all_settings(conn)
+        if changed:
+            _hl_cache.clear()
     return {"settings": settings}
 
 
@@ -2330,7 +2345,8 @@ _HL_INFO = "https://api.hyperliquid.xyz/info"
 # Spot coins that are USD-pegged — valued 1:1 rather than priced off the book.
 _HL_STABLES = {"USDC", "USDT", "USDT0", "USDE", "USDH", "DAI"}
 _HL_TIMEOUT = 10.0
-_hl_cache: dict[str, Any] = {"snapshot": None, "fetched_at": 0.0, "error": None}
+_hl_state_lock = threading.Lock()  # settings commit and cache publication; never held across await
+_hl_cache: dict[str, Any] = {}
 _WATCH_CACHE: dict[str, Any] = {"key": None, "re": None}
 
 # Per-coin conviction floor shown next to open positions (a static heuristic;
@@ -2444,11 +2460,18 @@ def _hl_position_row(p: dict[str, Any], dex: str | None) -> dict[str, Any] | Non
     }
 
 
-async def _hl_fetch(conn: sqlite3.Connection) -> dict[str, Any]:
-    addr = str(get_setting(conn, "hl_address") or "").strip()
-    if not addr or not re.fullmatch(r"0x[0-9a-fA-F]{40}", addr):
-        return {"ok": False, "error": "no_hl_address", "positions": [], "spot": [], "fills": [],
-                "account_value": None, "withdrawable": None, "fetched_at": _now_iso()}
+def _hl_identity(settings: dict[str, Any]) -> tuple[str, int]:
+    addr = str(settings.get("hl_address") or "").strip()
+    return (addr.lower() if re.fullmatch(r"0x[0-9a-fA-F]{40}", addr) else "",
+            settings[_HL_ADDRESS_REVISION])
+
+
+def _hl_empty(error: str) -> dict[str, Any]:
+    return {"ok": False, "error": error, "positions": [], "spot": [], "fills": [],
+            "account_value": None, "withdrawable": None, "fetched_at": _now_iso()}
+
+
+async def _hl_fetch(addr: str) -> dict[str, Any]:
     try:
         chs = await _hl_post({"type": "clearinghouseState", "user": addr, "dex": ""})
         positions = [_hl_position_row(p.get("position") or {}, None)
@@ -2536,7 +2559,7 @@ async def _hl_fetch(conn: sqlite3.Connection) -> dict[str, Any]:
             coin = p.get("coin") or ""
             p["conviction"] = _TOKEN_FLOOR.get(coin)
 
-        snap = {
+        return {
             "ok": True, "error": None,
             "fetched_at": _now_iso(),
             "account_value": account_value,            # perp leg only (kept for compatibility)
@@ -2548,27 +2571,40 @@ async def _hl_fetch(conn: sqlite3.Connection) -> dict[str, Any]:
             "fills": fill_rows,
             "warnings": warnings,
         }
-        _hl_cache.update({"snapshot": snap, "fetched_at": datetime.now(timezone.utc).timestamp(), "error": None})
-        return snap
     except Exception as exc:  # noqa: BLE001 — lane never fails the page
-        _hl_cache["error"] = str(exc)[:300]
-        snap = dict(_hl_cache["snapshot"] or {})
-        snap["ok"] = False
-        snap["error"] = str(exc)[:300]
-        return snap
+        return _hl_empty(str(exc)[:300])
 
 
 @router.get("/trades")
 async def trades_lane() -> dict[str, Any]:
-    with _db() as conn:
-        interval = max(15, int(get_setting(conn, "hl_poll_interval") or 60))
-    cache = _hl_cache
-    fresh = (cache.get("snapshot") is not None
-             and (datetime.now(timezone.utc).timestamp() - cache.get("fetched_at", 0.0)) < interval)
-    if fresh:
-        return cache["snapshot"]
-    with _db() as conn:
-        return await _hl_fetch(conn)
+    with _hl_state_lock:
+        with _db() as conn:
+            settings = all_settings(conn)
+        identity = _hl_identity(settings)
+        addr, revision = identity
+        scope = {"address": addr, "address_revision": revision}
+        if _hl_cache.get("identity") != identity:
+            _hl_cache.clear()
+        if not addr:
+            return {**_hl_empty("no_hl_address"), **scope}
+        interval = max(15, int(settings["hl_poll_interval"] or 60))
+        if _hl_cache and datetime.now(timezone.utc).timestamp() - _hl_cache["fetched_at"] < interval:
+            return _hl_cache["snapshot"]
+
+    result = await _hl_fetch(addr)
+    with _hl_state_lock:
+        with _db() as conn:
+            current = _hl_identity(all_settings(conn))
+        # Address alone is insufficient: A → B → A invalidates the first A.
+        if current != identity:
+            return {**_hl_empty("hl_address_changed"), **scope}
+        if result["ok"]:
+            snapshot = {**result, **scope}
+            _hl_cache.update(identity=identity, snapshot=snapshot, fetched_at=datetime.now(timezone.utc).timestamp())
+            return snapshot
+        if _hl_cache.get("identity") == identity:
+            return {**_hl_cache["snapshot"], "ok": False, "error": result["error"]}
+        return {**result, **scope}
 
 
 # ===========================================================================

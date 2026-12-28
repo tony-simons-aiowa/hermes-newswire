@@ -176,6 +176,18 @@ const SETTINGS = {
 
 function useQuery(options) {
   const key = options && Array.isArray(options.queryKey) ? options.queryKey.join('|') : ''
+  if (key.startsWith('hermes-newswire|trades')) {
+    const trades = globalThis.__nwTrades
+    if (!trades) return {}
+    trades.options = options
+    if (!trades.cache[key] && options.enabled !== false) {
+      const entry = trades.cache[key] = { isLoading: true, isFetching: true }
+      void Promise.resolve().then(() => options.queryFn())
+        .then(data => { entry.data = data }, error => { entry.error = error; entry.isError = true })
+        .finally(() => { entry.isLoading = false; entry.isFetching = false })
+    }
+    return trades.cache[key] || {}
+  }
   // Icon queries run through the harness's scripted rest() door. Memoize by
   // key (React Query caches across renders; a bare promise would re-fetch and
   // never resolve before the synchronous return).
@@ -265,7 +277,16 @@ const sdkStubSource = [
   'sdk.useValue = __useValue',
   'sdk.useMutation = __useMutation',
   'sdk.useQuery = __useQuery',
-  'sdk.queryClient = { invalidateQueries: () => {} }',
+  `sdk.queryClient = {
+    invalidateQueries: () => {},
+    cancelQueries: async () => {},
+    getQueryData: key => globalThis.__nwQueries[key.join('|')]?.data,
+    setQueryData: (key, next) => {
+      const cache = globalThis.__nwQueries
+      const k = key.join('|')
+      cache[k] = { data: typeof next === 'function' ? next(cache[k]?.data) : next }
+    }
+  }`,
   'export const queryClient = sdk.queryClient',
   'export default sdk',
   'export const atom = __atom',
@@ -350,7 +371,7 @@ const contributions = []
 const ctx = {
   rest: async (path, opts) => {
     restLog.push({ path, opts })
-    const out = restBehavior({ path, opts })
+    const out = await restBehavior({ path, opts })
     if (out && out.throw) throw out.throw
     return (out && out.body) || {}
   },
@@ -661,6 +682,89 @@ check(imgs[0] && imgs[0].props.src === ICON_DATA_URL,
   'favicon src is the data: URL fetched via rest(/icon.json), got ' + (imgs[0] && String(imgs[0].props.src).slice(0, 40)))
 const iconCall = restLog.find(c => c.path.startsWith('/icon.json?url='))
 check(!!iconCall && iconCall.path.includes(encodeURIComponent(ICON_URL)), 'renderer requested the icon through the backend proxy door')
+
+// 9) The ticker and Trades tab share only the currently selected wallet revision.
+clearQueries()
+const tradeState = globalThis.__nwTrades = { cache: {} }
+const A = `0x${'ab'.repeat(20)}`
+const B = `0x${'cd'.repeat(20)}`
+const wallet = (address, revision) => ({
+  ...SETTINGS, hl_address: address, hl_address_revision: revision,
+  ticker_lanes: { news: false, trades: true }
+})
+const snapshot = (address, revision, value, error = null) => ({
+  address, address_revision: revision, ok: !error, error, account_value: value
+})
+const queued = []
+scriptRest(({ path, opts }) => {
+  if (path.startsWith('/trades')) return new Promise(resolve => queued.push(body => resolve({ body })))
+  if (path === '/settings' && opts?.method === 'PATCH') return { body: { settings: savedWallet } }
+  return { body: {} }
+})
+const setWallet = (address, revision) => setQuery('hermes-newswire|settings', wallet(address, revision))
+globalThis.__nwLastTab = 'trades'
+const tab = () => textOf(pageCont.render())
+const ticker = () => textOf(tickerCont.render())
+setWallet(A, 1)
+tab()
+await flush()
+queued.shift()?.(snapshot(A, 1, 11))
+await flush()
+check(tab().includes('acct $11') && ticker().includes('acct $11'), 'selected wallet appears in both views')
+const last = contributions.find(c => c.id === 'askLast')
+const item = findAll(tickerCont.render(), n => n.props.title?.includes('acct $11') && n.props.onClick)[0]
+item?.props.onClick()
+const askCount = calls.hostRequest.length
+last.data.run()
+await flush()
+check(calls.hostRequest.length === askCount + 1, 'active wallet ticker item can be asked about')
+
+// Exercise the actual Settings save handler, without a subsequent settings GET.
+let savedWallet = wallet(B, 2)
+globalThis.__nwLastTab = 'settings'
+const settingsPage = pageCont.render()
+const addrInput = findAll(settingsPage, n => n.props.placeholder === '0x…')[0]
+addrInput?.props.onChange(B)
+deepRerender(settingsPage)
+findAll(settingsPage, n => n.props.children === 'Save' && n.props.onClick).at(-1)?.props.onClick()
+await flush()
+globalThis.__nwLastTab = 'trades'
+check(!tab().includes('acct $11') && !ticker().includes('acct $11'), 'successful save clears A immediately in both views')
+last.data.run()
+await flush()
+check(calls.hostRequest.length === askCount + 1, 'previous wallet ticker item cannot be recalled after save')
+
+const resolveB = queued.shift()
+setWallet(A, 3)
+check(!tab().includes('acct $11') && !ticker().includes('acct $11'), 'returning to A starts without its earlier snapshot')
+await flush()
+resolveB?.(snapshot(B, 2, 22, 'old wallet failure'))
+queued.shift()?.(snapshot(A, 1, 11, 'old revision fallback'))
+await flush()
+check(!tab().includes('old revision fallback') && !ticker().includes('acct $11'), 'reply must match current revision even when the address matches')
+check(!tab().includes('old wallet failure') && !ticker().includes('acct $22'), 'late B fallback stays out of the current views')
+
+setWallet(B, 4)
+tab()
+await flush()
+queued.shift()?.(snapshot(B, 4, 44, 'current fixture unavailable'))
+await flush()
+check(tab().includes('acct $44') && ticker().includes('acct $44'), 'current wallet fallback remains visible')
+setWallet('', 5)
+check(tab().includes('Set a Hyperliquid address') && !ticker().includes('acct $44'), 'removal clears trade data and shows setup guidance')
+await flush()
+check(tradeState.options.enabled === false && tradeState.options.refetchInterval === false && queued.length === 0, 'no trades polling without an address')
+
+setWallet(B, 6)
+setQuery('hermes-newswire|settings', { ...wallet(B, 6), ticker_lanes: { news: true, trades: false } })
+ticker()
+check(tradeState.options.enabled === false, 'disabled ticker lane does not poll')
+tab()
+check(tradeState.options.enabled === true && tradeState.options.refetchInterval === 45_000, 'mounted Trades tab polls with ticker lane disabled')
+await flush()
+queued.shift()?.(snapshot(A, 3, 33, 'other wallet fallback'))
+await flush()
+check(!tab().includes('other wallet fallback') && !tab().includes('acct $33'), 'Trades tab rejects a mismatched reply on its current query')
 
 // ---------------------------------------------------------------------------
 console.log(

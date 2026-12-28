@@ -84,6 +84,8 @@ const SPEED_DURATIONS = { slow: 240, normal: 150, fast: 80 } // seconds per loop
 const ROTATE_MS = 8000 // reduced-motion: static headline rotation
 const TICKER_POLL_MS = 30_000
 const PAGE_POLL_MS = 60_000
+const TRADES_POLL_MS = 45_000
+const SETTINGS_KEY = [ID, 'settings']
 
 // Backend setting ranges (dashboard/plugin_api.py):
 //   max_article_age_hours: int >= 0 (0 = keep forever)
@@ -290,6 +292,7 @@ async function askHermes(it) {
   if (!it) return
   let prompt
   if (it.kind === 'trade') {
+    if (!matchesWallet(it, queryClient.getQueryData(SETTINGS_KEY))) return
     prompt = `My Hyperliquid lane shows: ${it.title}${it.detail ? ` (${it.detail})` : ''}. Explain what this means and whether my position is at risk.`
   } else {
     prompt = `Summarize this article and tell me why it matters:\n\n${it.title || '(untitled)'}\n${it.url || it.canonical_url || ''}`
@@ -342,12 +345,13 @@ function useAgeTick(ms = 30_000) {
 
 function useSettings() {
   const q = useQuery({
-    queryKey: [ID, 'settings'],
+    queryKey: SETTINGS_KEY,
     queryFn: async () => ((await rest('/settings')) || {}).settings || null,
     refetchInterval: TICKER_POLL_MS,
     staleTime: 15_000,
     retry: 1
   })
+  useEffect(() => clearLastTrade(q.data), [q.data])
   return [q, q.data]
 }
 
@@ -362,15 +366,37 @@ function useSources() {
   return [q, Array.isArray(q.data) ? q.data : []]
 }
 
-function useTrades(enabled = true) {
-  return useQuery({
-    queryKey: [ID, 'trades'],
-    queryFn: async () => ((await rest('/trades')) || {}),
-    enabled,
-    refetchInterval: enabled ? 45_000 : false,
+function walletAddress(settings) {
+  const address = settings?.hl_address?.trim().toLowerCase() || ''
+  return /^0x[0-9a-f]{40}$/.test(address) ? address : ''
+}
+
+function matchesWallet(snapshot, settings) {
+  const address = walletAddress(settings)
+  return !!address && snapshot?.address === address && snapshot.address_revision === settings.hl_address_revision
+}
+
+function clearLastTrade(settings) {
+  const item = $lastItem.get()
+  if (item?.kind === 'trade' && !matchesWallet(item, settings)) $lastItem.set(null)
+}
+
+function useTrades(settings, enabled = true) {
+  const address = walletAddress(settings)
+  const revision = settings?.hl_address_revision
+  const active = enabled && !!address && Number.isInteger(revision)
+  const q = useQuery({
+    queryKey: [ID, 'trades', address, revision],
+    queryFn: async () => {
+      const result = await rest('/trades')
+      return matchesWallet(result, settings) && result.error !== 'hl_address_changed' ? result : null
+    },
+    enabled: active,
+    refetchInterval: active ? TRADES_POLL_MS : false,
     staleTime: 40_000,
     retry: 1
   })
+  return { ...q, data: active && matchesWallet(q.data, settings) ? q.data : null }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -518,13 +544,14 @@ function buildTickerItems({ articles, grouping, trades, lanes, paused }) {
   const laneOn = k => !lanes || lanes[k] !== false
   if (laneOn('trades') && trades) {
     const t = trades
+    const wallet = { address: t.address, address_revision: t.address_revision }
     if (Array.isArray(t.positions) && t.positions.length) {
       t.positions.slice(0, 4).forEach(p => {
         const sign = p.upnl >= 0 ? '+' : ''
         const liqTxt = p.liq_pct != null ? ` · liq ${p.liq_pct}%` : ''
         const cvTxt = p.conviction != null ? ` · cv ${p.conviction}` : ''
         out.push({
-          kind: 'trade', lane: 'trades', key: `t${p.coin}`, label: 'TRADES',
+          ...wallet, kind: 'trade', lane: 'trades', key: `t${p.coin}`, label: 'TRADES',
           sym: p.side === 'LONG' ? '▲' : '▼',
           title: `${p.coin} ${p.side} ${p.size} · ${sign}$${p.upnl} · ${p.lev || '?'}x${liqTxt}${cvTxt}`,
           detail: `entry ${p.entry_px} mark ${p.mark_px}`, url: null
@@ -538,12 +565,12 @@ function buildTickerItems({ articles, grouping, trades, lanes, paused }) {
       const acct = t.total_value ?? t.account_value
       const split = t.spot_value != null ? ` · perp $${t.account_value} + spot $${t.spot_value}` : ''
       out.push({
-        kind: 'trade', lane: 'trades', key: 'tflat', label: 'TRADES', sym: '◆',
+        ...wallet, kind: 'trade', lane: 'trades', key: 'tflat', label: 'TRADES', sym: '◆',
         title: `Flat · acct $${acct}${split}${lastTxt}`,
         detail: t.error || '', url: null
       })
     } else if (t.error) {
-      out.push({ kind: 'trade', lane: 'trades', key: 'terr', label: 'TRADES', sym: '!', title: `HL: ${t.error}`, detail: '', url: null })
+      out.push({ ...wallet, kind: 'trade', lane: 'trades', key: 'terr', label: 'TRADES', sym: '!', title: `HL: ${t.error}`, detail: '', url: null })
     }
   }
   const newsItems = groupTickerArticles(paused ? [] : (articles || []), grouping)
@@ -570,7 +597,7 @@ function NewswireTicker() {
     staleTime: TICKER_POLL_MS - 5_000,
     retry: false
   })
-  const tradesQ = useTrades(lanes?.trades === true)
+  const tradesQ = useTrades(settings, lanes?.trades === true)
   const reduced = useReducedMotion()
   useAgeTick()
   const fontSizePx = Math.min(20, Math.max(9, Number(settings?.ticker_font_size) || 11))
@@ -946,9 +973,14 @@ function WatchlistTab({ sources, prefs, setPrefs }) {
 }
 
 function TradesTab() {
-  const q = useTrades()
+  const [settingsQ, settings] = useSettings()
+  const q = useTrades(settings)
+  if (settingsQ.isError && !settings) return jsx(QueryErrorBanner, { q: settingsQ, label: 'settings' })
+  if (!settings) return jsx(GlyphSpinner, {})
+  const address = walletAddress(settings)
+  if (!address) return jsx('div', { className: `${ID}-card`, children: 'Set a Hyperliquid address in Settings → Signals to view trades.' })
   const t = q.data || {}
-  const refresh = () => queryClient.invalidateQueries({ queryKey: [ID, 'trades'] })
+  const refresh = () => queryClient.invalidateQueries({ queryKey: [ID, 'trades', address, settings.hl_address_revision], exact: true })
   const pos = t.positions || []
   const spot = t.spot || []
   const fills = t.fills || []
@@ -963,8 +995,11 @@ function TradesTab() {
     t.error ? jsx('div', { className: `${ID}-card`, children: jsx('span', { className: `${ID}-err`, children: `Hyperliquid: ${t.error}` }) }) : null,
     jsx('div', { className: `${ID}-scrollwrap`, children:
       jsx(ScrollArea, { className: 'h-full', children:
-        q.isLoading
+        q.isError && !q.data
+          ? jsx(QueryErrorBanner, { q, label: 'trades' })
+          : q.isLoading
           ? jsx('div', { className: 'grid h-full place-items-center p-4', children: jsx(GlyphSpinner, {}) })
+          : !q.data ? jsx('div', { className: `${ID}-card`, children: 'Waiting for the current Hyperliquid account snapshot.' })
           : jsxs('div', { children: [
               pos.length === 0 && !t.error
                 ? jsxs('div', { className: `${ID}-card`, children: [
@@ -1332,9 +1367,17 @@ function SettingsTab() {
   openArticleMode = s?.open_article_behavior === 'external' ? 'external' : 'internal'
   const save = useMutation({
     mutationFn: patch => rest('/settings', { method: 'PATCH', body: patch }),
-    onSuccess: (_data, patch) => {
+    onSuccess: async (data, patch) => {
       setSaveError('')
-      queryClient.invalidateQueries({ queryKey: [ID, 'settings'] })
+      if (patch && 'hl_address' in patch && data?.settings) {
+        // Don't let a settings GET started before the save overwrite its result.
+        await queryClient.cancelQueries({ queryKey: SETTINGS_KEY, exact: true })
+        const saved = data.settings
+        queryClient.setQueryData(SETTINGS_KEY, current =>
+          current?.hl_address_revision > saved.hl_address_revision ? current : saved)
+        clearLastTrade(queryClient.getQueryData(SETTINGS_KEY))
+      }
+      queryClient.invalidateQueries({ queryKey: SETTINGS_KEY })
       // Pane registration follows ticker_enabled / ticker_font_size live.
       if (patch && ('ticker_enabled' in patch || 'ticker_font_size' in patch) && applyTickerSettingsFn) {
         applyTickerSettingsFn({ ...s, ...patch })
@@ -1448,7 +1491,8 @@ function SettingsTab() {
               jsx(Button, { size: 'xs', variant: 'outline', onClick: () => save.mutate({ hl_address: hlAddr.trim() }), children: 'Save' })
             ]})
           ]}),
-          jsx(Choice, { label: 'Trade poll interval', k: 'hl_poll_interval', options: [{ id: '15', label: '15s' }, { id: '30', label: '30s' }, { id: '60', label: '60s' }, { id: '300', label: '5m' }] }),
+          jsx(Choice, { label: 'Trade snapshot cache age', k: 'hl_poll_interval', options: [{ id: '15', label: '15s' }, { id: '30', label: '30s' }, { id: '60', label: '60s' }, { id: '300', label: '5m' }] }),
+          jsx('div', { className: 'text-xs text-(--ui-text-quaternary)', children: 'The open Trades tab and the enabled ticker trades lane check for updates every 45s when an address is set. The backend reuses a fresh snapshot.' }),
           jsx(Toggle, { label: 'Pin high-severity signals (pins cluster)', k: 'pins_enabled' })
         ]})
       })

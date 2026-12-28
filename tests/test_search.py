@@ -56,7 +56,8 @@ def test_search_empty_query_rejected(plugin, client):
     assert r.status_code == 400
 
 
-def test_search_hostname_falls_back_to_discovery(plugin, client, fake_fetch):
+def test_search_hostname_falls_back_to_discovery(plugin, client, fake_fetch, monkeypatch):
+    monkeypatch.setattr(plugin, "_resolve_host_sync", lambda host: ["93.184.216.34"])
     page = b'<html><head><link rel="alternate" type="application/rss+xml" href="/feed"></head></html>'
     fake_fetch({
         "https://nasa.gov": lambda h: outcome(plugin, page, ctype="text/html"),

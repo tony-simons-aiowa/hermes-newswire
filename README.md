@@ -86,10 +86,13 @@ RSS 2.0, RSS 1.0/RDF, Atom, JSON Feed. Discovery: `<link rel="alternate">` tags 
 
 ## Security
 
-Source URLs are untrusted: http/https only (no file/ftp), loopback/private/link-local/CGNAT/metadata addresses blocked (literal, hex/octal legacy forms, AND post-DNS resolution), redirects validated per hop (max 3), 5s connect / 15s total timeouts, 5 MB body cap, all feed HTML stripped before storage. OPML import validates every URL through the same gates. Self-hosted feed generators (e.g. RSSHub on `localhost`) can be opted in per exact `host:port` via `~/.hermes/state/newswire/trusted_endpoints.txt` — see `trusted_endpoints.txt.example`. Trust is granted for the URL you configured and never carries across a redirect from an untrusted page; a discovered `<link>` still has to be an allowlisted `host:port` itself (links found on a trusted page only match when they do). A trusted host may resolve to loopback/private addresses only. No telemetry, no remote service, no secrets.
+Source URLs are untrusted by default: HTTP(S) only, no non-public addresses (including literal and legacy IP spellings and DNS answers), and redirects are validated per hop (max 3). Requests have a 5s connect / 15s total timeout and a 5 MB body cap. Feed HTML is stripped before storage, and OPML import validates each feed URL.
+
+For self-hosted feeds, list exact `host:port` entries in `<Hermes root>/state/newswire/trusted_endpoints.txt` (shared across profiles; see [`trusted_endpoints.txt.example`](trusted_endpoints.txt.example)). A portless entry matches only the URL scheme's default port. A fetch or discovery started from an allowlisted URL may use the local exception on a redirect hop or discovered feed candidate **only if that target also matches the allowlist**. A request started from an unlisted URL cannot gain the exception through a redirect or discovery. Targets not eligible for the exception must pass the normal public-IP checks. When the exception applies, all resolved IPs must be loopback or in the supported IPv4 private / IPv6 unique-local ranges; link-local and metadata addresses remain blocked. Connections still use validated-IP pinning. No telemetry or secrets required.
 
 **Favicons are proxied** (`GET /icon.json?url=…`): the backend fetches icons
-through the same SSRF gate + validated-IP pinning as feeds and returns a
+through the public-IP SSRF gate (no trusted-endpoint exception on icon fetches)
+with validated-IP pinning and returns a
 base64 data URL (image content-type allowlist, 64 KB cap, 24 h TTL cache,
 failures return `data_url: null` plus an `error` reason — never raw bytes).
 The renderer's `<img>` tags therefore never resolve attacker-controlled
@@ -108,7 +111,7 @@ The newswire database and settings live at `<Hermes root>/state/newswire/newswir
 
 The ticker has two lanes: **news** (on by default) and **trades** (off by default — enable it after entering your own Hyperliquid address). Lane toggles, watchlist, HL address, notification and pin settings live in Settings → Signal lanes / Signals.
 
-- **Trades lane (opt-in)** — live Hyperliquid snapshot via the public info API (zero keys): open positions with uPnL/lev/liq-distance, or *Flat · acct $X · last fill* when flat. Handles the HIP-3 builder clearinghouses (`perpDexs` merge) so `xyz:`/`flx:`/etc. positions never vanish. Off by default with no address pre-filled: set `hl_address` and turn the trades lane on in Settings. Requests go through the same SSRF gate and pinned-IP transport as feeds. Poll interval default 60s.
+- **Trades lane (opt-in)** — Hyperliquid snapshot via the public info API (zero keys): open positions with uPnL/lev/liq-distance, or *Flat · acct $X · last fill* when flat. Includes HIP-3 builder clearinghouses (`perpDexs` merge). Set `hl_address` and turn on the trades lane to see it in the ticker. The open **Trades tab** can poll even when the ticker trades lane is off. With an address set, either view polls the same backend query every 45s while active; neither polls for trades without an address. `hl_poll_interval` is the backend's snapshot freshness window (default 60s), not a timer for outbound requests. The tab's Refresh button rechecks the backend and may still receive a fresh cached snapshot. Changing or clearing the address clears the previous snapshot; a failed refresh can show the last successful snapshot only if the wallet selection is unchanged. Requests use the same SSRF gate and pinned-IP transport as feeds.
 - **Alert pins** — high-severity items (watchlist matches) pin as a `⚠ n` chip instead of scrolling past.
 - **Watchlist lens** — keyword watchlist (empty by default): matched headlines are accent-highlighted in the strip, listed in the Watchlist tab, and can fire a desktop notification when `notify_on_watch` is enabled.
 - **Ask Hermes (bonus)** — ⌘K *Newswire: Ask Hermes About Last Item*, plus right-click / long-press on any lane item: sends a context-aware prompt to the focused chat (`prompt.submit`).
@@ -138,7 +141,7 @@ Free X alternative: public Telegram channels via their **`t.me/s/<username>` pre
 env -u PYTHONPATH ~/.hermes/hermes-agent/venv/bin/python -m pytest tests/ -q
 node --check desktop/plugin.js
 node tests/ui/esm-render.mjs        # stateless render smoke (26 checks)
-node tests/ui/interaction.mjs       # stateful interaction tests (33 checks)
+node tests/ui/interaction.mjs       # stateful interaction tests (46 checks)
 ```
 
 ## Agent-friendly development
