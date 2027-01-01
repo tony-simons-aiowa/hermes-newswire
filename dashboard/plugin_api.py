@@ -114,7 +114,7 @@ def _shared_home() -> Path:
     """
     return Path(get_default_hermes_root())
 
-PLUGIN_VERSION = "0.1.0"
+PLUGIN_VERSION = "0.1.1"
 USER_AGENT = f"hermes-newswire/{PLUGIN_VERSION} (+https://github.com/NousResearch/hermes-agent)"
 logger = logging.getLogger("hermes.plugins.newswire")
 
